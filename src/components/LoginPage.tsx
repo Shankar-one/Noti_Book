@@ -73,12 +73,13 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess, initialErr
       };
 
       try {
-        localStorage.setItem(
+        sessionStorage.setItem(
           'notibook_demo_auth',
           JSON.stringify({ session: demoSession, user: demoUser })
         );
+        localStorage.removeItem('notibook_demo_auth');
       } catch (err) {
-        console.warn('Failed to persist demo auth in localStorage:', err);
+        console.warn('Failed to persist demo auth in sessionStorage:', err);
       }
 
       setTimeout(() => {

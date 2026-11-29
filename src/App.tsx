@@ -246,20 +246,27 @@ export default function App() {
 
     async function initAuth() {
       try {
-        // 1. Check demo session if active
-        const demoAuth = localStorage.getItem('notibook_demo_auth');
-        if (demoAuth) {
-          try {
-            const parsed = JSON.parse(demoAuth);
-            if (parsed?.session) {
-              if (isMounted) {
-                setSession(parsed.session);
-                setUser(parsed.user || null);
-                setAuthLoading(false);
+        // 1. Clear any legacy persistent demo auth from localStorage so app starts fresh on login screen
+        if (typeof localStorage !== 'undefined') {
+          localStorage.removeItem('notibook_demo_auth');
+        }
+
+        // 2. Check active tab demo session in sessionStorage (preserves login on page refresh within the tab)
+        if (typeof sessionStorage !== 'undefined') {
+          const demoAuth = sessionStorage.getItem('notibook_demo_auth');
+          if (demoAuth) {
+            try {
+              const parsed = JSON.parse(demoAuth);
+              if (parsed?.session) {
+                if (isMounted) {
+                  setSession(parsed.session);
+                  setUser(parsed.user || null);
+                  setAuthLoading(false);
+                }
+                return;
               }
-              return;
-            }
-          } catch {}
+            } catch {}
+          }
         }
 
         if (!isSupabaseConfigured) {
@@ -267,7 +274,7 @@ export default function App() {
           return;
         }
 
-        // 2. Retrieve session from Supabase if configured
+        // 3. Retrieve session from Supabase if configured
         const initialSession = await getSupabaseSession();
         if (isMounted && initialSession) {
           setSession(initialSession);
@@ -286,7 +293,8 @@ export default function App() {
     const unsubscribe = subscribeToAuthChanges((newSession, newUser) => {
       if (isMounted) {
         // Preserve active demo session
-        const demoAuth = localStorage.getItem('notibook_demo_auth');
+        const demoAuth = (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('notibook_demo_auth')) ||
+          (typeof localStorage !== 'undefined' && localStorage.getItem('notibook_demo_auth'));
         if (demoAuth) return;
 
         if (newSession) {
@@ -310,7 +318,12 @@ export default function App() {
 
   const handleLogout = async () => {
     try {
-      localStorage.removeItem('notibook_demo_auth');
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.removeItem('notibook_demo_auth');
+      }
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem('notibook_demo_auth');
+      }
       await signOutUser();
     } finally {
       setSession(null);

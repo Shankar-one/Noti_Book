@@ -59,42 +59,25 @@ export function getSupabaseStatus(): { connected: boolean; url: string; projectR
  * Enables instant session recovery on page refresh without waiting for network calls.
  */
 export function getCachedSession(): { session: Session | null; user: User | null } {
-  if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
+  if (typeof window === 'undefined') {
     return { session: null, user: null };
   }
 
   try {
-    // 1. Check demo session first
-    const demoAuth = localStorage.getItem('notibook_demo_auth');
-    if (demoAuth) {
-      const parsed = JSON.parse(demoAuth);
-      if (parsed?.session) {
-        return { session: parsed.session, user: parsed.user || null };
-      }
-    }
-
-    // 2. Check Supabase persisted session
-    const status = getSupabaseStatus();
-    const primaryKey = status.projectRef ? `sb-${status.projectRef}-auth-token` : null;
-    
-    let supabaseAuthStr: string | null = primaryKey ? localStorage.getItem(primaryKey) : null;
-    
-    if (!supabaseAuthStr) {
-      for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
-        if (key && key.startsWith('sb-') && key.endsWith('-auth-token')) {
-          supabaseAuthStr = localStorage.getItem(key);
-          break;
+    // 1. Check tab demo session first in sessionStorage (preserves active tab across reload, starts clean on new tab)
+    if (typeof sessionStorage !== 'undefined') {
+      const demoAuth = sessionStorage.getItem('notibook_demo_auth');
+      if (demoAuth) {
+        const parsed = JSON.parse(demoAuth);
+        if (parsed?.session) {
+          return { session: parsed.session, user: parsed.user || null };
         }
       }
     }
 
-    if (supabaseAuthStr) {
-      const parsed = JSON.parse(supabaseAuthStr);
-      const sessionObj = parsed.session || parsed;
-      if (sessionObj?.access_token && sessionObj?.user) {
-        return { session: sessionObj, user: sessionObj.user };
-      }
+    // Clean legacy demo auth from localStorage if present
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem('notibook_demo_auth');
     }
   } catch (err) {
     console.warn('[Auth] Error reading cached session:', err);
@@ -301,6 +284,9 @@ export async function handleAuthCallback(): Promise<AuthCallbackResult> {
  */
 export async function signOutUser(): Promise<{ error: Error | null }> {
   try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem('notibook_demo_auth');
+    }
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem('notibook_demo_auth');
     }

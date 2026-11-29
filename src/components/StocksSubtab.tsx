@@ -50,7 +50,8 @@ export const StocksSubtab: React.FC<StocksSubtabProps> = ({
   const [filterStatus, setFilterStatus] = useState<'All' | 'AVAILABLE' | 'LOW STOCK' | 'OUT OF STOCK'>('All');
   const [sortBy, setSortBy] = useState<'name' | 'priceAsc' | 'priceDesc' | 'stockAsc' | 'stockDesc'>('name');
 
-  const activeProducts = isPopulatedState ? products : [];
+  // activeProducts respects the current state's products (clean state displays clean products, populated state displays populated products)
+  const activeProducts = products;
 
   // Metrics
   const totalProducts = activeProducts.length;

@@ -3,6 +3,7 @@ import { GeminiLiveManager } from './GeminiLiveManager';
 import { WakeWordManager } from './WakeWordManager';
 import { ContextManager } from './ContextManager';
 import { ActionRouter, ActionRouterCallbacks } from './ActionRouter';
+import { SarvamStreamClient } from './SarvamStreamClient';
 import { VoiceState, PendingConfirmation } from './types';
 import { 
   detectLanguage, 
@@ -37,10 +38,17 @@ export class VoiceOrchestrator {
   private recognition: any = null;
   private isContinuousListening: boolean = false;
   private isRecognizing: boolean = false;
+  private isAssistantSpeaking: boolean = false;
+  private isExplicitlyStopped: boolean = false;
+  private ignoreSpeechUntil: number = 0;
+  private lastAssistantSpokenText: string = '';
+  private lastAssistantSpokenAt: number = 0;
   private speechCommitTimer: any = null;
   private latestHeardText: string = '';
+  private hasDetectedUserVoiceInTurn: boolean = false;
   private currentLanguagePreference: PreferredLanguage = 'english';
   private currentVoiceLanguage: UserLanguage = 'english';
+  private sarvamClient: SarvamStreamClient;
 
   constructor(actionCallbacks: ActionRouterCallbacks = {}, events: VoiceOrchestratorEvents = {}) {
     this.events = events;
@@ -50,6 +58,34 @@ export class VoiceOrchestrator {
     this.audioManager = new AudioManager();
     this.contextManager = new ContextManager();
     this.actionRouter = new ActionRouter(actionCallbacks);
+
+    this.sarvamClient = new SarvamStreamClient({
+      onInterimTranscript: (text) => {
+        if (this.isAssistantSpeaking || this.audioManager.getIsPlaying() || Date.now() < this.ignoreSpeechUntil) {
+          return;
+        }
+        if (!text) return;
+        this.hasDetectedUserVoiceInTurn = true;
+        this.latestHeardText = text;
+        this.events.onInterimTranscript?.(text);
+
+        // Reset silence timer: 2.2s of natural pause after speech ends -> commit
+        if (this.speechCommitTimer) clearTimeout(this.speechCommitTimer);
+        this.speechCommitTimer = setTimeout(() => {
+          void this.commitCurrentSpeech();
+        }, 2200);
+      },
+      onFinalSegment: (_segment, full) => {
+        if (!this.isAssistantSpeaking && full) {
+          this.hasDetectedUserVoiceInTurn = true;
+          this.latestHeardText = full;
+          this.events.onInterimTranscript?.(full);
+        }
+      },
+      onError: (err) => {
+        console.warn('[VoiceOrchestrator] Sarvam streaming error:', err);
+      },
+    });
 
     this.geminiLive = new GeminiLiveManager(this.contextManager, this.actionRouter, {
       onStateChange: (state) => this.setState(state),
@@ -108,13 +144,7 @@ export class VoiceOrchestrator {
 
     const unblock = async () => {
       try {
-        const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-        if (AudioContextClass) {
-          const ctx = new AudioContextClass();
-          if (ctx.state === 'suspended') {
-            await ctx.resume();
-          }
-        }
+        this.audioManager.unlockAudioContext();
       } catch {}
 
       // If in IDLE state and wake word is not active, try arming wake word
@@ -200,21 +230,27 @@ export class VoiceOrchestrator {
       this.recognition = new SpeechRecognition();
       this.recognition.continuous = true;
       this.recognition.interimResults = true;
-      this.recognition.lang = 'en-US';
+      this.recognition.maxAlternatives = 1;
+      this.recognition.lang = 'en-IN';
 
       this.recognition.onstart = () => {
         this.isContinuousListening = true;
         this.isRecognizing = true;
-        this.setState('LISTENING');
-        console.log('[VoiceOrchestrator] Speech recognition active');
+        if (!this.isAssistantSpeaking) {
+          this.setState('LISTENING');
+        }
+        console.log('[VoiceOrchestrator] Speech recognition active (en-IN)');
       };
 
       this.recognition.onresult = (event: any) => {
-        // Barge-in: if assistant is speaking and user starts talking, interrupt playback
-        if (this.audioManager.getIsPlaying()) {
-          console.log('[VoiceOrchestrator] Barge-in detected: interrupting playback');
-          this.audioManager.interruptPlayback();
-          this.setState('LISTENING');
+        // Strict Echo Guard: Never transcribe while Jarvis is speaking or during acoustic tail cooldown
+        if (this.isAssistantSpeaking || this.audioManager.getIsPlaying() || Date.now() < this.ignoreSpeechUntil) {
+          return;
+        }
+
+        // If Sarvam AI real-time stream already has transcript in this turn, do NOT overwrite it with browser SpeechRecognition
+        if (this.sarvamClient.getFullTranscript().length > 0) {
+          return;
         }
 
         let fullFinalText = '';
@@ -233,18 +269,25 @@ export class VoiceOrchestrator {
         }
 
         const combined = (fullFinalText + (currentInterimText ? ' ' + currentInterimText : '')).trim();
+        if (!combined) return;
 
-        if (combined) {
-          this.latestHeardText = combined;
-          this.events.onInterimTranscript?.(combined);
-
-          // Reset silence timer: wait for 2.2 seconds of complete silence after speech ends
-          // This allows users to speak compound sentences with natural pauses without being cut off
-          if (this.speechCommitTimer) clearTimeout(this.speechCommitTimer);
-          this.speechCommitTimer = setTimeout(() => {
-            void this.commitCurrentSpeech();
-          }, 2200);
+        // Filter out residual speaker echo matching what Jarvis just said
+        if (this.isLikelyAssistantEcho(combined)) {
+          console.log('[VoiceOrchestrator] Ignored assistant echo:', combined);
+          this.latestHeardText = '';
+          this.events.onInterimTranscript?.('');
+          return;
         }
+
+        this.hasDetectedUserVoiceInTurn = true;
+        this.latestHeardText = combined;
+        this.events.onInterimTranscript?.(combined);
+
+        // Reset silence timer: wait 1.4 seconds of silence after speech ends for snappy response
+        if (this.speechCommitTimer) clearTimeout(this.speechCommitTimer);
+        this.speechCommitTimer = setTimeout(() => {
+          void this.commitCurrentSpeech();
+        }, 1400);
       };
 
       this.recognition.onerror = async (e: any) => {
@@ -258,6 +301,11 @@ export class VoiceOrchestrator {
           return;
         }
 
+        // Silent timeout or no audible speech detected in this chunk
+        if (e.error === 'no-speech') {
+          return;
+        }
+
         // Fallback to server-side Gemini audio transcription on network or service errors
         if (e.error === 'network' || e.error === 'service-not-allowed') {
           console.log('[VoiceOrchestrator] Using server-side Gemini audio transcription fallback...');
@@ -267,10 +315,21 @@ export class VoiceOrchestrator {
 
       this.recognition.onend = () => {
         this.isRecognizing = false;
-        // If we are supposed to be continuously listening in active session, restart
-        if (this.isContinuousListening && this.currentState !== 'IDLE' && this.currentState !== 'ERROR' && this.currentState !== 'ENDING') {
+        // Only auto-restart if actively listening AND Jarvis is not currently speaking
+        if (
+          this.isContinuousListening &&
+          !this.isAssistantSpeaking &&
+          this.currentState !== 'IDLE' &&
+          this.currentState !== 'ERROR' &&
+          this.currentState !== 'ENDING'
+        ) {
           setTimeout(() => {
-            if (this.isContinuousListening && this.recognition && !this.isRecognizing) {
+            if (
+              this.isContinuousListening &&
+              !this.isAssistantSpeaking &&
+              this.recognition &&
+              !this.isRecognizing
+            ) {
               try {
                 this.recognition.start();
               } catch {}
@@ -292,13 +351,19 @@ export class VoiceOrchestrator {
       this.speechCommitTimer = null;
     }
 
-    const textToCommit = this.latestHeardText.trim();
+    this.setState('PROCESSING');
+
+    // Collect complete final transcript from Sarvam AI stream
+    const sarvamFinal = await this.sarvamClient.finalize();
+    const textToCommit = (sarvamFinal || this.latestHeardText).trim();
     this.latestHeardText = '';
     this.events.onInterimTranscript?.('');
 
-    if (textToCommit) {
-      console.log('[VoiceOrchestrator] Committing full voice utterance:', textToCommit);
+    if (textToCommit && textToCommit.length >= 2) {
+      console.log('[VoiceOrchestrator] Committing full voice utterance from Sarvam AI:', textToCommit);
       this.audioManager.resetRecordedAudio();
+      this.hasDetectedUserVoiceInTurn = false;
+      this.setState('UNDERSTANDING');
       
       // Momentarily abort and restart recognition so Chrome clears its buffer for the next utterance
       if (this.recognition) {
@@ -311,34 +376,67 @@ export class VoiceOrchestrator {
       return;
     }
 
-    // Fallback: If Web Speech produced no text, check the audio recorded in MediaRecorder!
+    // Strict protection: If user remained silent or no audible speech was detected, NEVER submit to Gemini!
+    if (!this.hasDetectedUserVoiceInTurn && !this.audioManager.getHasAudioActivity()) {
+      console.log('[VoiceOrchestrator] No speech detected in turn. Ignoring silence without generating any action.');
+      this.audioManager.resetRecordedAudio();
+      this.setState('IDLE');
+      if (this.isContinuousListening && !this.isExplicitlyStopped) {
+        const sarvamLang = this.currentVoiceLanguage === 'hindi' ? 'hi-IN' : 'auto';
+        this.sarvamClient.connect(sarvamLang).catch(() => {});
+        this.setState('LISTENING');
+      }
+      return;
+    }
+
+    // Only if voice activity was genuinely detected:
+    this.setState('UNDERSTANDING');
     const transcribed = await this.attemptGeminiAudioTranscription();
-    if (!transcribed && this.isContinuousListening && this.currentState === 'LISTENING') {
-      // Keep listening
+    this.hasDetectedUserVoiceInTurn = false;
+    if (!transcribed) {
+      this.setState('IDLE');
+      if (this.isContinuousListening && !this.isExplicitlyStopped) {
+        // Reconnect Sarvam stream to keep listening
+        const sarvamLang = this.currentVoiceLanguage === 'hindi' ? 'hi-IN' : 'auto';
+        this.sarvamClient.connect(sarvamLang).catch(() => {});
+        this.setState('LISTENING');
+      }
     }
   }
 
   /**
-   * Transcribe recorded audio with server-side Gemini STT fallback
+   * Transcribe recorded audio with server-side Gemini STT fallback only when genuine speech was detected
    */
   private async attemptGeminiAudioTranscription(): Promise<boolean> {
+    if (!this.audioManager.getHasAudioActivity()) {
+      console.log('[VoiceOrchestrator] Skipping audio fallback: microphone detected silence.');
+      this.audioManager.resetRecordedAudio();
+      return false;
+    }
+
     const recorded = await this.audioManager.getRecordedAudioBase64();
     if (recorded && recorded.base64) {
+      console.log(`[VoiceOrchestrator] Attempting audio transcription fallback (${recorded.mimeType}, size: ${recorded.base64.length} chars)`);
       this.setState('THINKING');
-      this.events.onInterimTranscript?.('Converting audio to text...');
+      this.events.onInterimTranscript?.('Transcribing audio...');
       const transcript = await this.audioManager.transcribeAudio(
         recorded.base64,
         recorded.mimeType,
-        'english'
+        this.currentVoiceLanguage
       );
       this.events.onInterimTranscript?.('');
       this.audioManager.resetRecordedAudio();
-      if (transcript && transcript.trim()) {
-        console.log('[VoiceOrchestrator] Successfully transcribed full audio via Gemini STT:', transcript);
-        await this.handleFinalUserUtterance(transcript.trim());
+      const cleanTranscript = (transcript || '').trim();
+      const hasRealWords = /[a-zA-Z\u0900-\u097F]{2,}/.test(cleanTranscript) && !/^(0+:[0-9]+|00:00|likh\s*lo)$/i.test(cleanTranscript);
+      if (cleanTranscript && cleanTranscript.length >= 3 && hasRealWords) {
+        console.log('[VoiceOrchestrator] Successfully transcribed full audio via STT fallback:', cleanTranscript);
+        await this.handleFinalUserUtterance(cleanTranscript);
         return true;
+      } else {
+        console.log('[VoiceOrchestrator] Fallback STT produced empty or non-speech artifact. Ignoring silence.');
       }
     }
+    this.audioManager.resetRecordedAudio();
     return false;
   }
 
@@ -354,10 +452,14 @@ export class VoiceOrchestrator {
 
     let trailingCommand = '';
     if (rawTranscript) {
-      trailingCommand = rawTranscript.replace(
-        /\b(hey|hay|hi|hello|ok|okay)?\s*(jarvis|jervis|jarves|javis|jarvish|service|travis|charvis|jahvis|jarvisis|jarvises|jar\s*vis|job\s*is|tarvis|jawis)\b/gi,
-        ''
-      ).replace(/^[,:.\s]+|[,:.\s]+$/g, '').trim();
+      trailingCommand = rawTranscript
+        .replace(
+          /\b(hey|hay|hi|hello|ok|okay|oye|sun|suno)?\s*(jarvis|jervis|jarves|javis|jarvish|service|travis|charvis|jahvis|jarvisis|jarvises|jar\s*vis|job\s*is|tarvis|jawis)\b/gi,
+          ''
+        )
+        .replace(/(जार्विस|हे\s*जार्विस|हाय\s*जार्विस|सुनो\s*जार्विस|जारविस|ए\s*जार्विस|सर्विस)/gi, '')
+        .replace(/^[,:.\s]+|[,:.\s]+$/g, '')
+        .trim();
     }
 
     // Open the recording feature immediately!
@@ -366,14 +468,13 @@ export class VoiceOrchestrator {
     if (trailingCommand.length >= 2) {
       console.log('[VoiceOrchestrator] Direct command detected with wake word:', trailingCommand);
       await this.handleFinalUserUtterance(trailingCommand);
+      await this.stopActiveSession();
       return;
     }
+  }
 
-    // User only said "Hey Jarvis":
-    const greetingText = 'Yes, I am listening.';
-    this.events.onJarvisSpokenText?.(greetingText, 'english');
-    this.events.onTranscript?.('assistant', greetingText, 'english');
-    void this.audioManager.speakText(greetingText, 'english');
+  public getAudioManager(): AudioManager {
+    return this.audioManager;
   }
 
   /**
@@ -385,29 +486,60 @@ export class VoiceOrchestrator {
       return;
     }
 
+    this.isExplicitlyStopped = false;
+
+    // Synchronously unlock audio context inside the user activation turn!
+    this.audioManager.unlockAudioContext();
+
     this.audioManager.interruptPlayback();
     this.setState('CONNECTING');
 
     await this.wakeWordManager.stop();
 
+    // Play instant pleasant wake chime so user knows Jarvis is listening
+    this.audioManager.playWakeChime();
+
+    // Reset voice activity detection and clear all previous transcripts
+    this.latestHeardText = '';
+    this.hasDetectedUserVoiceInTurn = false;
+    this.audioManager.resetRecordedAudio();
+    this.sarvamClient.clear();
+    this.events.onInterimTranscript?.('');
+    this.contextManager.clearPendingConfirmation();
+    this.events.onPendingConfirmationChange?.(null);
+
     // Wait a brief tick for microphone device release before reconnecting
-    await new Promise((r) => setTimeout(r, 100));
+    await new Promise((r) => setTimeout(r, 60));
 
     await this.geminiLive.connect();
 
-    // Start audio volume analysis with speech presence extender
+    // Connect Sarvam AI real-time streaming STT
+    const sarvamLang = (forceAccentLang || this.currentVoiceLanguage) === 'hindi' ? 'hi-IN' : 'auto';
+    this.sarvamClient.connect(sarvamLang).catch((err) => {
+      console.warn('[VoiceOrchestrator] Sarvam stream connect note:', err);
+    });
+
+    // Start audio volume analysis and stream audio chunks to Sarvam AI
     try {
       await this.audioManager.startCapture(
-        () => {},
+        (pcmBase64) => {
+          this.sarvamClient.sendAudioChunk(pcmBase64);
+        },
         (vol) => {
           this.events.onVolumeChange?.(vol);
-          // If user is actively speaking (vol > 0.08), push the commit timer back by 2.2s
-          if (vol > 0.08 && this.latestHeardText) {
-            if (this.speechCommitTimer) {
-              clearTimeout(this.speechCommitTimer);
+          // If user is actively speaking (vol > 0.02) and Jarvis is NOT speaking
+          if (!this.isAssistantSpeaking && this.currentState === 'LISTENING') {
+            if (vol > 0.02) {
+              this.hasDetectedUserVoiceInTurn = true;
+              if (this.speechCommitTimer) {
+                clearTimeout(this.speechCommitTimer);
+                this.speechCommitTimer = null;
+              }
+            } else if (this.hasDetectedUserVoiceInTurn && !this.speechCommitTimer) {
+              // User was speaking and is now silent: commit speech after 1.5s
               this.speechCommitTimer = setTimeout(() => {
                 void this.commitCurrentSpeech();
-              }, 2200);
+              }, 1500);
             }
           }
         }
@@ -421,12 +553,15 @@ export class VoiceOrchestrator {
       return;
     }
 
-    // Start continuous speech recognition if available in browser
+    // Start continuous speech recognition if available in browser immediately
     this.isContinuousListening = true;
-    if (this.recognition && !this.isRecognizing) {
+    if (this.recognition) {
       try {
-        this.recognition.lang = 'en-US';
-        this.recognition.start();
+        const langCode = (forceAccentLang || this.currentVoiceLanguage) === 'hindi' ? 'hi-IN' : 'en-IN';
+        this.recognition.lang = langCode;
+        if (!this.isRecognizing) {
+          this.recognition.start();
+        }
       } catch (e) {
         console.warn('[VoiceOrchestrator] recognition start warning:', e);
       }
@@ -436,22 +571,32 @@ export class VoiceOrchestrator {
     this.setState('LISTENING');
 
     if (initialGreeting) {
-      const langForGreeting = forceAccentLang || this.currentVoiceLanguage;
+      // Display greeting in transcript record, but do NOT block microphone with spoken TTS
       this.events.onTranscript?.('assistant', initialGreeting, this.currentVoiceLanguage);
-      void this.speakAssistantResponse(initialGreeting, langForGreeting);
     }
   }
 
   /**
-   * Stop active voice session and return to IDLE wake-word mode
+   * Stop active voice session immediately and return to clean IDLE state.
+   * Completely stops microphone capture, finalizes pending audio, transcribes,
+   * routes to Gemini exactly once, and releases the microphone without auto-restarting.
    */
   public async stopActiveSession(): Promise<void> {
-    console.log('[VoiceOrchestrator] Stopping active session...');
+    console.log('[VoiceOrchestrator] Stopping active session via explicit Stop...');
+    this.isExplicitlyStopped = true;
     this.isContinuousListening = false;
     if (this.speechCommitTimer) {
       clearTimeout(this.speechCommitTimer);
       this.speechCommitTimer = null;
     }
+
+    // Immediately stop wake-word if it was somehow running
+    try {
+      await this.wakeWordManager.stop();
+    } catch {}
+
+    // STEP 1: Immediately stop microphone capture so browser mic turns OFF right away!
+    await this.audioManager.stopCaptureAsync();
 
     if (this.recognition) {
       try {
@@ -460,46 +605,73 @@ export class VoiceOrchestrator {
       try {
         this.recognition.stop();
       } catch {}
+      this.isRecognizing = false;
     }
 
     this.audioManager.interruptPlayback();
 
-    // If user was actively speaking and had captured text, process the full utterance
-    if (this.latestHeardText.trim()) {
-      const textToProcess = this.latestHeardText.trim();
-      this.latestHeardText = '';
-      this.events.onInterimTranscript?.('');
-      this.audioManager.stopCapture();
+    // STEP 2: Transition to PROCESSING state (mic is stopped, audio finalizing)
+    this.setState('PROCESSING');
+
+    // STEP 3: Finalize Sarvam AI stream to receive complete final transcript
+    const sarvamFinal = await this.sarvamClient.finalize();
+    const textToProcess = (sarvamFinal || this.latestHeardText).trim();
+    this.latestHeardText = '';
+    this.events.onInterimTranscript?.('');
+
+    if (textToProcess && textToProcess.length >= 2) {
+      // STEP 4: Transition to UNDERSTANDING state (Gemini processing transcript)
+      this.setState('UNDERSTANDING');
       this.audioManager.resetRecordedAudio();
       this.geminiLive.disconnect();
-      this.setState('IDLE');
       await this.handleFinalUserUtterance(textToProcess);
-      this.reArmWakeWord();
+      this.setState('IDLE');
       return;
     }
 
-    // If Web Speech API didn't produce any text, fallback to Gemini transcription of the whole recorded audio
-    const transcribed = await this.attemptGeminiAudioTranscription();
-    this.audioManager.stopCapture();
+    // Strict protection: If user remained silent or no speech was detected, stop cleanly without generating any action!
+    if (this.hasDetectedUserVoiceInTurn || this.audioManager.getHasAudioActivity()) {
+      console.log('[VoiceOrchestrator] Speech activity detected during session, attempting final audio transcription...');
+      this.setState('UNDERSTANDING');
+      await this.attemptGeminiAudioTranscription();
+    } else {
+      console.log('[VoiceOrchestrator] No speech detected during session. Remaining clean without creating any transaction.');
+    }
+
+    this.hasDetectedUserVoiceInTurn = false;
     this.audioManager.resetRecordedAudio();
     this.geminiLive.disconnect();
     this.setState('IDLE');
-
-    if (!transcribed) {
-      this.reArmWakeWord();
-    }
   }
 
   private reArmWakeWord(): void {
-    setTimeout(async () => {
-      if (this.currentState === 'IDLE') {
+    if (this.isExplicitlyStopped) {
+      console.log('[VoiceOrchestrator] Not re-arming wake word: session was explicitly stopped.');
+      return;
+    }
+
+    const tryArm = async (attempts = 0) => {
+      if (this.isExplicitlyStopped) return;
+      if (this.isAssistantSpeaking || this.currentState === 'SPEAKING' || this.currentState === 'RECORDING') {
+        if (attempts < 30) {
+          setTimeout(() => tryArm(attempts + 1), 300);
+        }
+        return;
+      }
+
+      if (this.currentState === 'IDLE' || this.currentState === 'WAITING_FOR_CONFIRMATION') {
         try {
-          await this.wakeWordManager.start();
+          if (!this.wakeWordManager.isListening()) {
+            await this.wakeWordManager.start();
+            console.log('[VoiceOrchestrator] Wake word listener re-armed successfully');
+          }
         } catch (err) {
           console.warn('[VoiceOrchestrator] WakeWord re-arm error:', err);
         }
       }
-    }, 250);
+    };
+
+    setTimeout(() => tryArm(0), 300);
   }
 
   /**
@@ -507,7 +679,7 @@ export class VoiceOrchestrator {
    */
   public async toggleSession(): Promise<void> {
     if (this.currentState === 'IDLE' || this.currentState === 'ERROR') {
-      await this.startActiveSession('Yes, I am listening.', 'english');
+      await this.startActiveSession();
     } else {
       await this.stopActiveSession();
     }
@@ -529,16 +701,22 @@ export class VoiceOrchestrator {
   public async handleFinalUserUtterance(rawText: string): Promise<void> {
     let text = rawText.trim();
 
-    // Strip leading "Hey Jarvis" / "Jarvis" if spoken inside the utterance
-    text = text.replace(/^(hey\s+jarvis|hi\s+jarvis|hello\s+jarvis|ok\s+jarvis|jarvis)\s*[,:]?\s*/i, '').trim();
+    // Strip leading "Hey Jarvis" / "Jarvis" if spoken inside the utterance (both English & Hindi)
+    text = text
+      .replace(/^(hey\s+jarvis|hi\s+jarvis|hello\s+jarvis|ok\s+jarvis|jarvis|हे\s*जार्विस|हाय\s*जार्विस|सुनो\s*जार्विस|जारविस|ए\s*जार्विस|सर्विस)\s*[,:]?\s*/i, '')
+      .trim();
+
+    const userLang = detectLanguage(text, this.getLanguagePreference());
+    this.currentVoiceLanguage = userLang;
+    const isHindi = userLang === 'hindi' || userLang === 'hinglish';
+
     if (!text) {
-      const ack = 'Yes, I am listening.';
-      this.events.onTranscript?.('assistant', ack, 'english');
-      await this.speakAssistantResponse(ack, 'english');
+      const ack = isHindi ? 'हाँ, मैं सुन रहा हूँ।' : 'Yes, I am listening.';
+      this.events.onTranscript?.('assistant', ack, userLang);
+      await this.speakAssistantResponse(ack, userLang);
       return;
     }
 
-    this.currentVoiceLanguage = 'english';
     const lower = text.toLowerCase();
 
     // Check for exit keywords
@@ -548,11 +726,13 @@ export class VoiceOrchestrator {
       lower === 'exit' ||
       lower === 'close' ||
       lower === 'bye' ||
-      lower === 'goodbye'
+      lower === 'goodbye' ||
+      lower === 'alvida' ||
+      lower === 'band karo'
     ) {
-      const byeMsg = 'Goodbye! Have a great day.';
-      this.events.onTranscript?.('assistant', byeMsg, 'english');
-      await this.speakAssistantResponse(byeMsg, 'english');
+      const byeMsg = isHindi ? 'अलविदा! आपका दिन शुभ हो।' : 'Goodbye! Have a great day.';
+      this.events.onTranscript?.('assistant', byeMsg, userLang);
+      await this.speakAssistantResponse(byeMsg, userLang);
       await this.stopActiveSession();
       return;
     }
@@ -562,44 +742,131 @@ export class VoiceOrchestrator {
   }
 
   /**
-   * Speaks the response with barge-in support and resumes listening
-   * Matches spoken audio language to generated response text language
+   * Pauses browser SpeechRecognition and clears any buffered audio/transcript
+   * before Jarvis speaks so Jarvis never records its own voice.
+   */
+  private pauseRecognitionForSpeech(): void {
+    this.isAssistantSpeaking = true;
+    this.latestHeardText = '';
+    this.events.onInterimTranscript?.('');
+    if (this.speechCommitTimer) {
+      clearTimeout(this.speechCommitTimer);
+      this.speechCommitTimer = null;
+    }
+    this.audioManager.resetRecordedAudio();
+    this.sarvamClient.close();
+
+    if (this.recognition && this.isRecognizing) {
+      try {
+        this.recognition.abort();
+      } catch {}
+    }
+  }
+
+  /**
+   * Resumes browser SpeechRecognition after a brief acoustic tail cooldown
+   * once Jarvis finishes speaking.
+   */
+  private resumeRecognitionAfterSpeech(): void {
+    this.isAssistantSpeaking = false;
+    this.ignoreSpeechUntil = Date.now() + 500;
+    this.latestHeardText = '';
+    this.audioManager.resetRecordedAudio();
+
+    if (
+      this.isContinuousListening &&
+      this.currentState !== 'IDLE' &&
+      this.currentState !== 'ENDING' &&
+      this.currentState !== 'ERROR'
+    ) {
+      const sarvamLang = this.currentVoiceLanguage === 'hindi' ? 'hi-IN' : 'auto';
+      this.sarvamClient.connect(sarvamLang).catch(() => {});
+
+      if (this.recognition && !this.isRecognizing) {
+        setTimeout(() => {
+          if (
+            this.isContinuousListening &&
+            !this.isAssistantSpeaking &&
+            this.recognition &&
+            !this.isRecognizing &&
+            this.currentState !== 'IDLE' &&
+            this.currentState !== 'ENDING'
+          ) {
+            try {
+              this.recognition.lang = 'en-IN';
+              this.recognition.start();
+            } catch {}
+          }
+        }, 350);
+      }
+    } else {
+      this.reArmWakeWord();
+    }
+  }
+
+  /**
+   * Detects whether a recognized transcript is just residual speaker echo of what Jarvis just said.
+   */
+  private isLikelyAssistantEcho(heard: string): boolean {
+    if (!this.lastAssistantSpokenText || Date.now() - this.lastAssistantSpokenAt > 6000) {
+      return false;
+    }
+    const cleanHeard = heard.toLowerCase().replace(/[^a-z0-9\s]/g, '').trim();
+    const cleanSpoken = this.lastAssistantSpokenText.toLowerCase().replace(/[^a-z0-9\s]/g, '').trim();
+    if (!cleanHeard || cleanHeard.length < 4) return false;
+    if (cleanSpoken.includes(cleanHeard) || cleanHeard.includes(cleanSpoken)) {
+      return true;
+    }
+    const heardWords = cleanHeard.split(/\s+/);
+    const spokenWords = new Set(cleanSpoken.split(/\s+/));
+    if (heardWords.length >= 3) {
+      const overlap = heardWords.filter((w) => spokenWords.has(w)).length;
+      if (overlap / heardWords.length >= 0.75) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Speaks the response while pausing mic recognition to prevent echo feedback, then resumes listening.
    */
   private async speakAssistantResponse(text: string, lang?: string): Promise<void> {
+    this.lastAssistantSpokenText = text;
+    this.lastAssistantSpokenAt = Date.now();
+    this.pauseRecognitionForSpeech();
+
     const hasPendingConfirm = Boolean(this.contextManager.getPendingConfirmation());
     this.setState(hasPendingConfirm ? 'WAITING_FOR_CONFIRMATION' : 'SPEAKING');
     const spokenLang = (lang as UserLanguage) || this.currentVoiceLanguage;
     this.events.onJarvisSpokenText?.(text, spokenLang);
 
     let finished = false;
-    const safetyTimer = setTimeout(() => {
-      if (!finished) {
-        finished = true;
-        if (this.contextManager.getPendingConfirmation()) {
-          this.setState('WAITING_FOR_CONFIRMATION');
-        } else if (this.isContinuousListening && this.currentState !== 'IDLE' && this.currentState !== 'ENDING') {
-          this.setState('LISTENING');
-        }
-      }
-    }, 12000);
-
-    await this.audioManager.speakText(text, spokenLang, () => {
+    const onDone = () => {
       if (!finished) {
         finished = true;
         clearTimeout(safetyTimer);
+        this.isAssistantSpeaking = false;
         if (this.contextManager.getPendingConfirmation()) {
           this.setState('WAITING_FOR_CONFIRMATION');
         } else if (this.isContinuousListening && this.currentState !== 'IDLE' && this.currentState !== 'ENDING') {
           this.setState('LISTENING');
-        } else if (!this.isContinuousListening && this.currentState === 'SPEAKING') {
+        } else if (!this.isContinuousListening) {
           this.setState('IDLE');
         }
+        this.resumeRecognitionAfterSpeech();
+        this.reArmWakeWord();
       }
-    });
+    };
+
+    const safetyTimer = setTimeout(onDone, 12000);
+
+    await this.audioManager.speakText(text, spokenLang, onDone);
   }
 
   public cleanup(): void {
     this.stopActiveSession();
+    this.sarvamClient.close();
     this.wakeWordManager.destroy();
     this.audioManager.cleanup();
   }

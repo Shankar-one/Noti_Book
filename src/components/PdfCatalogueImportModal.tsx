@@ -21,6 +21,7 @@ interface PdfCatalogueImportModalProps {
   onClose: () => void;
   existingProducts: Product[];
   onImportSuccess: (items: CatalogueImportProduct[]) => void;
+  isPopulatedState?: boolean;
 }
 
 export const PdfCatalogueImportModal: React.FC<PdfCatalogueImportModalProps> = ({
@@ -28,6 +29,7 @@ export const PdfCatalogueImportModal: React.FC<PdfCatalogueImportModalProps> = (
   onClose,
   existingProducts,
   onImportSuccess,
+  isPopulatedState,
 }) => {
   const [file, setFile] = useState<File | null>(null);
   const [isParsing, setIsParsing] = useState(false);
@@ -39,6 +41,14 @@ export const PdfCatalogueImportModal: React.FC<PdfCatalogueImportModalProps> = (
   const [updateStock, setUpdateStock] = useState(true);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleCancel = () => {
+    setFile(null);
+    setParsedItems([]);
+    setStep('upload');
+    setParseError(null);
+    onClose();
+  };
 
   if (!isOpen) return null;
 
@@ -71,6 +81,7 @@ export const PdfCatalogueImportModal: React.FC<PdfCatalogueImportModalProps> = (
         body: JSON.stringify({
           fileData: base64Data,
           fileName: pdfFile.name,
+          displayState: isPopulatedState ? 'populated' : 'clean',
         }),
       });
 
@@ -101,6 +112,7 @@ export const PdfCatalogueImportModal: React.FC<PdfCatalogueImportModalProps> = (
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           sampleType: 'sample-abc',
+          displayState: isPopulatedState ? 'populated' : 'clean',
         }),
       });
 
@@ -158,6 +170,7 @@ export const PdfCatalogueImportModal: React.FC<PdfCatalogueImportModalProps> = (
           items: parsedItems,
           updateExistingPrices: updatePrices,
           updateExistingStock: updateStock,
+          displayState: isPopulatedState ? 'populated' : 'clean',
         }),
       });
 
@@ -167,7 +180,7 @@ export const PdfCatalogueImportModal: React.FC<PdfCatalogueImportModalProps> = (
       }
 
       onImportSuccess(parsedItems);
-      onClose();
+      handleCancel();
     } catch (err: any) {
       setParseError(err.message || 'Import failed. Please try again.');
     } finally {
@@ -207,7 +220,7 @@ export const PdfCatalogueImportModal: React.FC<PdfCatalogueImportModalProps> = (
           </div>
 
           <button
-            onClick={onClose}
+            onClick={handleCancel}
             className="p-1.5 rounded-xl text-[#8C827A] hover:text-[#1E232A] hover:bg-[#FAF7F2] transition-colors"
           >
             <X size={18} />
@@ -464,7 +477,7 @@ export const PdfCatalogueImportModal: React.FC<PdfCatalogueImportModalProps> = (
 
               <div className="flex items-center gap-2">
                 <button
-                  onClick={onClose}
+                  onClick={handleCancel}
                   className="px-4 py-2 rounded-xl text-xs font-semibold text-[#655E57] hover:bg-[#FAF7F2] border border-[#EFE9DF] transition-colors cursor-pointer"
                 >
                   Cancel

@@ -7,3 +7,4 @@ export * from './ActionRouter';
 export * from './GeminiLiveManager';
 export * from './VoiceOrchestrator';
 export * from './VoiceSessionManager';
+export * from './SarvamStreamClient';

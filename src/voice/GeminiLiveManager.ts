@@ -1,7 +1,8 @@
 import { ActionRouter } from './ActionRouter';
 import { ContextManager } from './ContextManager';
-import { Customer } from '../types';
+import { Customer, Product } from '../types';
 import { fetchCustomers } from '../api/customers';
+import { fetchProducts } from '../api/products';
 import { detectLanguage, UserLanguage, formatLocalizedResponse, isConfirmationUtterance, isCancellationUtterance } from './LanguageUtils';
 import { VoiceState, VoiceServerResponse, PendingConfirmation, StrictVoiceIntent } from './types';
 import { SemanticActionPlanner, DatabaseSnapshot } from './SemanticActionPlanner';
@@ -266,6 +267,14 @@ export class GeminiLiveManager {
             this.actionRouter.navigate(target, {
               customerName: tc.args.customerName,
             }, userLang);
+          } else if (tc.name === 'add_to_bill') {
+            this.actionRouter.notifyAddToBill(tc.args.items, tc.args.customerName);
+          } else if (tc.name === 'update_bill_qty') {
+            this.actionRouter.notifyUpdateBillItem(tc.args.targetProductName, tc.args.newQty, tc.args.deltaQty);
+          } else if (tc.name === 'remove_from_bill') {
+            this.actionRouter.notifyRemoveFromBill(tc.args.targetProductName, tc.args.removeQty, tc.args.removeAll);
+          } else if (tc.name === 'clear_bill') {
+            this.actionRouter.notifyClearBill();
           } else if (tc.name === 'end_conversation') {
             this.callbacks.onStateChange?.('ENDING');
             this.callbacks.onEndSession?.(data.reply, userLang);
@@ -288,10 +297,13 @@ export class GeminiLiveManager {
     }
 
     // 3. Local Semantic Planner Fallback (Also enforces confirmation before mutating!)
-    const knownCustomers: Customer[] = await fetchCustomers();
+    const [knownCustomers, knownProducts] = await Promise.all([
+      fetchCustomers().catch(() => []),
+      fetchProducts().catch(() => [])
+    ]);
     const dbSnapshot: DatabaseSnapshot = {
       customers: knownCustomers.map(c => ({ id: c.id, name: c.name, balance: c.balance, phone: c.phone })),
-      products: [],
+      products: knownProducts.map(p => ({ id: p.id, name: p.name, stockQty: p.stockQty, sellPrice: p.sellPrice })),
       transactions: [],
       totalReceivables: knownCustomers.filter(c => c.balance > 0).reduce((s, c) => s + c.balance, 0),
     };
@@ -340,6 +352,25 @@ export class GeminiLiveManager {
         const dest = item.parameters.destination || 'home';
         const res = this.actionRouter.navigate(dest, { customerName: item.parameters.customerName }, userLang);
         lastReply = res.responseText;
+      } else if (item.action === 'ADD_TO_BILL') {
+        this.actionRouter.notifyAddToBill(item.parameters.items, item.parameters.customerName);
+        const itemSummary = (item.parameters.items || []).map((i: any) => `${i.qty} ${i.name}`).join(', ');
+        lastReply = userLang === 'hindi' ? `बिलिंग में ${itemSummary} जोड़ दिया गया है।` : `Added ${itemSummary} to the billing screen.`;
+      } else if (item.action === 'UPDATE_BILL_ITEM') {
+        this.actionRouter.notifyUpdateBillItem(item.parameters.targetProductName, item.parameters.newQty, item.parameters.deltaQty);
+        if (item.parameters.deltaQty) {
+          lastReply = item.parameters.deltaQty > 0
+            ? (userLang === 'hindi' ? `${item.parameters.targetProductName} की संख्या ${item.parameters.deltaQty} बढ़ा दी गई है।` : `Increased ${item.parameters.targetProductName} quantity by ${item.parameters.deltaQty}.`)
+            : (userLang === 'hindi' ? `${item.parameters.targetProductName} की संख्या ${Math.abs(item.parameters.deltaQty)} घटा दी गई है।` : `Reduced ${item.parameters.targetProductName} quantity by ${Math.abs(item.parameters.deltaQty)}.`);
+        } else {
+          lastReply = userLang === 'hindi' ? `${item.parameters.targetProductName} की संख्या ${item.parameters.newQty} कर दी गई है।` : `Updated ${item.parameters.targetProductName} quantity to ${item.parameters.newQty}.`;
+        }
+      } else if (item.action === 'REMOVE_FROM_BILL') {
+        this.actionRouter.notifyRemoveFromBill(item.parameters.targetProductName, item.parameters.removeQty, item.parameters.removeAll);
+        lastReply = userLang === 'hindi' ? `${item.parameters.targetProductName} को बिल से हटा दिया गया है।` : `Removed ${item.parameters.targetProductName} from the bill.`;
+      } else if (item.action === 'CLEAR_BILL') {
+        this.actionRouter.notifyClearBill();
+        lastReply = userLang === 'hindi' ? 'बिल साफ कर दिया गया है।' : 'Cleared all items from the bill.';
       } else if (item.action === 'GET_CUSTOMER_BALANCE' || item.action === 'GET_LEDGER') {
         const res = await this.actionRouter.getBalance(item.parameters.customerName, userLang);
         this.contextManager.setActiveCustomer(res.customer);

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   Mic, 
   Volume2, 
@@ -12,11 +12,14 @@ import {
   Globe,
   Loader2,
   Pencil,
-  XCircle
+  XCircle,
+  User,
+  Bot,
+  Sparkles
 } from 'lucide-react';
 import { voiceSession } from '../voice';
 import { VoiceState, ConversationTurn, PendingConfirmation, StrictVoiceIntent } from '../voice/types';
-import { UserLanguage, PreferredLanguage } from '../voice/LanguageUtils';
+import { UserLanguage, PreferredLanguage, detectLanguage, getBalanceDisplayInfo } from '../voice/LanguageUtils';
 
 interface JarvisHUDProps {
   onNavigateToTab?: (tab: 'home' | 'customers' | 'book', subtab?: 'billing' | 'transactions' | 'stocks') => void;
@@ -24,6 +27,7 @@ interface JarvisHUDProps {
 
 export const JarvisHUD: React.FC<JarvisHUDProps> = () => {
   const [voiceState, setVoiceState] = useState<VoiceState>('IDLE');
+  const [isStopping, setIsStopping] = useState<boolean>(false);
   const [volume, setVolume] = useState<number>(0);
   const [lastMessage, setLastMessage] = useState<string>('');
   const [lastUserUtterance, setLastUserUtterance] = useState<string>('');
@@ -34,6 +38,8 @@ export const JarvisHUD: React.FC<JarvisHUDProps> = () => {
   const [isWakeWordActive, setIsWakeWordActive] = useState<boolean>(true);
   const [expanded, setExpanded] = useState<boolean>(false);
   const [showDevTestMode, setShowDevTestMode] = useState<boolean>(false);
+  const [turns, setTurns] = useState<ConversationTurn[]>([]);
+  const chatScrollRef = useRef<HTMLDivElement>(null);
 
   // Confirmation & Edit / Saving / Success states
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
@@ -50,6 +56,13 @@ export const JarvisHUD: React.FC<JarvisHUDProps> = () => {
     setLangPref(voiceSession.getLanguagePreference());
     setIsWakeWordActive(voiceSession.isWakeWordListening());
 
+    try {
+      const recent = voiceSession.getContextManager()?.getRecentTurns() || [];
+      if (recent.length > 0) {
+        setTurns(recent);
+      }
+    } catch {}
+
     const unsubscribe = voiceSession.subscribe({
       onStateChange: (state) => {
         setVoiceState(state);
@@ -64,6 +77,13 @@ export const JarvisHUD: React.FC<JarvisHUDProps> = () => {
         if (turn.lang) {
           setCurrentLang(turn.lang);
         }
+        setTurns((prev) => {
+          const last = prev[prev.length - 1];
+          if (last && last.role === turn.role && last.text === turn.text) {
+            return prev;
+          }
+          return [...prev.slice(-15), turn];
+        });
         if (turn.role === 'user') {
           setLastUserUtterance(turn.text);
           setInterimTranscript('');
@@ -126,14 +146,20 @@ export const JarvisHUD: React.FC<JarvisHUDProps> = () => {
       }
       await voiceSession.start();
     } else {
-      await voiceSession.stop();
+      await voiceSession.commitCurrentSpeech();
     }
   };
 
   const handleStop = async () => {
-    await voiceSession.stop();
-    if (!pendingConfirmation) {
-      setExpanded(false);
+    if (isStopping) return;
+    setIsStopping(true);
+    try {
+      await voiceSession.stop();
+      if (!pendingConfirmation) {
+        setExpanded(false);
+      }
+    } finally {
+      setIsStopping(false);
     }
   };
 
@@ -222,6 +248,8 @@ export const JarvisHUD: React.FC<JarvisHUDProps> = () => {
     IDLE: 'bg-[#1C232B] text-white border-slate-700/80 shadow-2xl',
     CONNECTING: 'bg-[#1C232B] text-amber-200 border-amber-500/60 shadow-2xl shadow-amber-950/40',
     LISTENING: 'bg-[#1C232B] text-white border-[#E85D43] shadow-2xl shadow-[#E85D43]/20',
+    PROCESSING: 'bg-[#1C232B] text-cyan-200 border-cyan-500/60 shadow-2xl shadow-cyan-950/40',
+    UNDERSTANDING: 'bg-[#1C232B] text-indigo-200 border-indigo-500/60 shadow-2xl shadow-indigo-950/40',
     THINKING: 'bg-[#1C232B] text-indigo-200 border-indigo-500/60 shadow-2xl shadow-indigo-950/40',
     SPEAKING: 'bg-[#1C232B] text-white border-emerald-500/80 shadow-2xl shadow-emerald-950/30',
     WAITING_FOR_CONFIRMATION: 'bg-[#1C232B] text-amber-100 border-amber-400 shadow-2xl shadow-amber-950/50 ring-2 ring-amber-400/30',
@@ -237,24 +265,27 @@ export const JarvisHUD: React.FC<JarvisHUDProps> = () => {
       return 'Connecting to Jarvis...';
     }
     if (voiceState === 'LISTENING') {
-      return 'Listening to you...';
+      return currentLang === 'hindi' ? 'सुन रहा हूँ...' : currentLang === 'hinglish' ? 'Sun raha hoon...' : 'Listening...';
     }
-    if (voiceState === 'THINKING') {
-      return 'Interpreting command...';
+    if (voiceState === 'PROCESSING') {
+      return currentLang === 'hindi' ? 'ऑडियो प्रोसेस हो रहा है...' : currentLang === 'hinglish' ? 'Audio process ho raha hai...' : 'Processing audio...';
+    }
+    if (voiceState === 'UNDERSTANDING' || voiceState === 'THINKING') {
+      return currentLang === 'hindi' ? 'समझ रहा हूँ...' : currentLang === 'hinglish' ? 'Samajh raha hoon...' : 'Understanding intent...';
     }
     if (voiceState === 'SPEAKING') {
-      return 'Jarvis speaking';
+      return currentLang === 'hindi' ? 'जार्विस बोल रहा है...' : 'Jarvis speaking...';
     }
     if (voiceState === 'ENDING') {
       return 'Session ending...';
     }
     if (voiceState === 'ERROR') {
-      return '⚠️ Microphone Access Compulsory';
+      return '⚠️ Microphone Access Required';
     }
     if (isWakeWordActive) {
-      return '🎙️ Say "Hey Jarvis" (Listening)';
+      return '🎙️ Say "Hey Jarvis"';
     } else {
-      return '🎙️ Tap to Enable "Hey Jarvis"';
+      return '🎙️ Tap mic to start';
     }
   };
 
@@ -270,6 +301,12 @@ export const JarvisHUD: React.FC<JarvisHUDProps> = () => {
     }
     if (voiceState === 'LISTENING') {
       return 'Speak naturally... e.g. "Add 1000 to Ramesh\'s account"';
+    }
+    if (voiceState === 'PROCESSING') {
+      return 'Finalizing audio capture...';
+    }
+    if (voiceState === 'UNDERSTANDING' || voiceState === 'THINKING') {
+      return 'Interpreting command with Gemini...';
     }
     if (voiceState === 'SPEAKING') {
       return lastMessage;
@@ -291,14 +328,18 @@ export const JarvisHUD: React.FC<JarvisHUDProps> = () => {
           {/* Status Icon & Label */}
           <div 
             onClick={async () => {
-              if (voiceState === 'IDLE' && !isWakeWordActive) {
-                const req = await voiceSession.requestMicPermission();
-                if (req.granted) {
-                  await voiceSession.enableWakeWord();
-                  setIsWakeWordActive(voiceSession.isWakeWordListening());
-                }
+              if (pendingConfirmation || voiceState === 'WAITING_FOR_CONFIRMATION') {
+                setExpanded(true);
+                return;
               }
-              setExpanded(!expanded);
+              if (voiceState === 'IDLE' || voiceState === 'ERROR') {
+                await handleToggleVoice();
+                setExpanded(true);
+              } else if (voiceState === 'LISTENING') {
+                await handleToggleVoice();
+              } else {
+                setExpanded(!expanded);
+              }
             }}
             className="flex items-center gap-2.5 flex-1 min-w-0 cursor-pointer select-none"
             role="button"
@@ -310,12 +351,21 @@ export const JarvisHUD: React.FC<JarvisHUDProps> = () => {
               <div className={`flex items-center justify-center w-9 h-9 rounded-xl transition-colors ${
                 pendingConfirmation || voiceState === 'WAITING_FOR_CONFIRMATION' ? 'bg-amber-500 text-slate-950 font-bold' :
                 voiceState === 'LISTENING' ? 'bg-[#E85D43] text-white animate-pulse' :
+                voiceState === 'PROCESSING' ? 'bg-cyan-600 text-white animate-pulse' :
+                voiceState === 'UNDERSTANDING' || voiceState === 'THINKING' ? 'bg-indigo-600 text-white animate-pulse' :
                 voiceState === 'SPEAKING' ? 'bg-emerald-500 text-white' :
-                voiceState === 'THINKING' ? 'bg-indigo-500 text-white animate-spin' :
                 voiceState === 'CONNECTING' ? 'bg-amber-600 text-white' :
                 'bg-slate-800 text-slate-300'
               }`}>
-                {voiceState === 'SPEAKING' ? <Volume2 size={18} /> : <Mic size={18} />}
+                {voiceState === 'SPEAKING' ? (
+                  <Volume2 size={18} />
+                ) : voiceState === 'UNDERSTANDING' || voiceState === 'THINKING' ? (
+                  <Sparkles size={18} />
+                ) : voiceState === 'PROCESSING' ? (
+                  <Loader2 size={18} className="animate-spin" />
+                ) : (
+                  <Mic size={18} />
+                )}
               </div>
 
               {voiceState === 'IDLE' && isWakeWordActive && (
@@ -348,7 +398,7 @@ export const JarvisHUD: React.FC<JarvisHUDProps> = () => {
 
           {/* Distinct Microphone / Session Controls (Clearly separated from Confirmation) */}
           <div className="flex items-center gap-1.5 shrink-0">
-            {voiceState === 'LISTENING' && interimTranscript && (
+            {voiceState === 'LISTENING' && (
               <button
                 type="button"
                 onClick={async () => {
@@ -359,7 +409,7 @@ export const JarvisHUD: React.FC<JarvisHUDProps> = () => {
                 aria-label="Process spoken sentence"
               >
                 <ArrowRight size={13} />
-                <span className="hidden sm:inline">Process</span>
+                <span className="hidden sm:inline">Done</span>
               </button>
             )}
 
@@ -481,27 +531,83 @@ export const JarvisHUD: React.FC<JarvisHUDProps> = () => {
                       )}
                     </div>
 
+                    {/* Itemized Bill Breakdown for CREATE_SALE */}
+                    {pendingConfirmation.intent === 'CREATE_SALE' && (() => {
+                      const itemsList = pendingConfirmation.billBreakdown || pendingConfirmation.payload?.items || [];
+                      if (itemsList.length === 0) return null;
+                      return (
+                        <div className="pt-2 border-t border-slate-800/80 space-y-1.5">
+                          <div className="flex items-center justify-between text-[10px] uppercase font-bold tracking-wider text-slate-400">
+                            <span>Item Breakdown</span>
+                            <span>Qty × Price</span>
+                          </div>
+                          <div className="rounded-lg bg-slate-900/90 border border-slate-800 divide-y divide-slate-800/70 overflow-hidden">
+                            {itemsList.map((it: any, idx: number) => {
+                              const itemQty = it.qty || it.requestedQty || 1;
+                              const itemPrice = it.price || it.sellPrice || (it.total ? it.total / itemQty : 0);
+                              const itemTotal = it.total || (itemQty * itemPrice);
+                              return (
+                                <div key={idx} className="flex items-center justify-between px-3 py-1.5 text-xs">
+                                  <div className="truncate max-w-[210px]">
+                                    <span className="font-semibold text-white block truncate">{it.name || it.productName}</span>
+                                    <span className="text-[10px] text-slate-400">₹{itemPrice.toLocaleString('en-IN')} / {it.unit || 'pcs'}</span>
+                                  </div>
+                                  <div className="text-right shrink-0">
+                                    <span className="text-[11px] text-slate-300 font-bold block">{itemQty} {it.unit || 'pcs'}</span>
+                                    <span className="text-xs font-black text-emerald-400">₹{itemTotal.toLocaleString('en-IN')}</span>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
                     {/* Balance Impact Preview */}
-                    {pendingConfirmation.amount !== null && pendingConfirmation.intent !== 'CREATE_CUSTOMER' && (
-                      <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-300">
-                        <span>
-                          Previous Balance:{' '}
-                          <strong className="text-white">₹{(pendingConfirmation.existingBalance ?? 0).toLocaleString('en-IN')}</strong>
-                        </span>
-                        <span>→</span>
-                        <span>
-                          New Balance:{' '}
-                          <strong className="text-amber-300">
-                            ₹{(
-                              (pendingConfirmation.existingBalance ?? 0) +
-                              (editIntent === 'RECORD_PAYMENT_RECEIVED' || editIntent === 'ADD_PAYABLE'
-                                ? -Number(editAmount || pendingConfirmation.amount || 0)
-                                : Number(editAmount || pendingConfirmation.amount || 0))
-                            ).toLocaleString('en-IN')}
-                          </strong>
-                        </span>
-                      </div>
-                    )}
+                    {pendingConfirmation.amount !== null && pendingConfirmation.intent !== 'CREATE_CUSTOMER' && (() => {
+                      const activeAmt = Number(editAmount || pendingConfirmation.amount || 0);
+                      const activeIntent = isEditingConfirmation ? editIntent : pendingConfirmation.intent;
+                      const activeDelta = (activeIntent === 'ADD_PAYABLE' || activeIntent === 'RECORD_PAYMENT_RECEIVED')
+                        ? -activeAmt
+                        : activeAmt;
+                      const calculatedNewBalance = (pendingConfirmation.existingBalance ?? 0) + activeDelta;
+                      const info = getBalanceDisplayInfo(
+                        pendingConfirmation.existingBalance ?? 0,
+                        calculatedNewBalance,
+                        editPersonName || pendingConfirmation.personName,
+                        activeIntent
+                      );
+
+                      return (
+                        <div className="pt-2.5 border-t border-slate-800/80 space-y-2">
+                          <div className="flex items-center justify-between text-[11px] text-slate-300">
+                            <span>
+                              {info.prevLabel}:{' '}
+                              <strong className="text-white font-extrabold">{info.prevFormatted}</strong>
+                            </span>
+                            <span className="text-slate-500 font-bold">→</span>
+                            <span>
+                              {info.newLabel}:{' '}
+                              <strong className={info.isPayable ? "text-rose-400 font-extrabold" : info.isReceivable ? "text-amber-300 font-extrabold" : "text-emerald-400 font-extrabold"}>
+                                {info.newFormatted}
+                              </strong>
+                            </span>
+                          </div>
+                          {info.statusSummary && (
+                            <div className={`text-[12px] font-bold text-center py-1.5 px-3 rounded-lg border ${
+                              info.isPayable 
+                                ? 'bg-rose-950/50 border-rose-800/60 text-rose-300' 
+                                : info.isReceivable 
+                                ? 'bg-amber-950/50 border-amber-800/60 text-amber-300' 
+                                : 'bg-emerald-950/50 border-emerald-800/60 text-emerald-300'
+                            }`}>
+                              {info.statusSummary}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 ) : (
                   /* Inline Edit Mode (✏️ Edit) */
@@ -563,6 +669,50 @@ export const JarvisHUD: React.FC<JarvisHUDProps> = () => {
                         className="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs focus:outline-none focus:border-emerald-500"
                       />
                     </div>
+
+                    {/* Live Preview in Edit Mode */}
+                    {pendingConfirmation.intent !== 'CREATE_CUSTOMER' && (() => {
+                      const activeAmt = Number(editAmount || pendingConfirmation.amount || 0);
+                      const activeDelta = (editIntent === 'ADD_PAYABLE' || editIntent === 'RECORD_PAYMENT_RECEIVED')
+                        ? -activeAmt
+                        : activeAmt;
+                      const calculatedNewBalance = (pendingConfirmation.existingBalance ?? 0) + activeDelta;
+                      const info = getBalanceDisplayInfo(
+                        pendingConfirmation.existingBalance ?? 0,
+                        calculatedNewBalance,
+                        editPersonName || pendingConfirmation.personName,
+                        editIntent
+                      );
+
+                      return (
+                        <div className="pt-2 border-t border-slate-800 space-y-1.5">
+                          <div className="flex items-center justify-between text-[11px] text-slate-300">
+                            <span>
+                              {info.prevLabel}:{' '}
+                              <strong className="text-white font-extrabold">{info.prevFormatted}</strong>
+                            </span>
+                            <span className="text-slate-500 font-bold">→</span>
+                            <span>
+                              {info.newLabel}:{' '}
+                              <strong className={info.isPayable ? "text-rose-400 font-extrabold" : info.isReceivable ? "text-amber-300 font-extrabold" : "text-emerald-400 font-extrabold"}>
+                                {info.newFormatted}
+                              </strong>
+                            </span>
+                          </div>
+                          {info.statusSummary && (
+                            <div className={`text-[11px] font-bold text-center py-1 px-2 rounded border ${
+                              info.isPayable 
+                                ? 'bg-rose-950/50 border-rose-800/60 text-rose-300' 
+                                : info.isReceivable 
+                                ? 'bg-amber-950/50 border-amber-800/60 text-amber-300' 
+                                : 'bg-emerald-950/50 border-emerald-800/60 text-emerald-300'
+                            }`}>
+                              {info.statusSummary}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
 
@@ -581,7 +731,7 @@ export const JarvisHUD: React.FC<JarvisHUDProps> = () => {
                       <span>Saving...</span>
                     </>
                   ) : (
-                    <span>✅ Confirm &amp; Save</span>
+                    <span>{pendingConfirmation.intent === 'CREATE_SALE' ? '✅ Confirm & Save Bill' : '✅ Confirm & Save'}</span>
                   )}
                 </button>
 
@@ -640,38 +790,90 @@ export const JarvisHUD: React.FC<JarvisHUDProps> = () => {
               </button>
             </form>
 
-            {/* Active Dialogue Turns */}
-            <div className="space-y-2 max-h-40 overflow-y-auto pr-1">
-              {interimTranscript && (
-                <div className="flex items-start gap-2 p-2.5 rounded-xl bg-[#E85D43]/20 border border-[#E85D43]/50 text-amber-200 animate-pulse">
-                  <span className="font-bold text-[#E85D43] shrink-0 text-[11px] uppercase tracking-wider flex items-center gap-1">
-                    <span className="w-1.5 h-1.5 rounded-full bg-[#E85D43] animate-ping" />
-                    Listening:
-                  </span>
-                  <span className="text-white font-medium italic">"{interimTranscript}..."</span>
-                </div>
-              )}
-
-              {lastUserUtterance && (
-                <div className="flex items-start gap-2 p-2 rounded-xl bg-slate-900/80 border border-slate-800">
-                  <span className="font-bold text-[#E85D43] shrink-0 text-[11px] uppercase tracking-wider">
-                    You:
-                  </span>
-                  <span className="text-slate-200">{lastUserUtterance}</span>
-                </div>
-              )}
-
-              {lastMessage && (
-                <div className="flex items-start gap-2 p-2.5 rounded-xl bg-emerald-950/40 border border-emerald-800/50 text-emerald-200">
-                  <Volume2 size={15} className="text-emerald-400 shrink-0 mt-0.5" />
-                  <div className="flex-1 min-w-0">
-                    <span className="font-bold text-emerald-400 block text-[10px] uppercase tracking-wider mb-0.5">
-                      Jarvis:
+            {/* Live Speech Recognition Display */}
+            {interimTranscript && (
+              <div className="p-3 rounded-xl bg-slate-950/90 border-2 border-[#E85D43]/80 shadow-lg shadow-[#E85D43]/10 space-y-1.5 animate-in fade-in duration-150">
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 text-[11px] font-extrabold text-[#E85D43] uppercase tracking-wider">
+                    <span className="relative flex h-2.5 w-2.5">
+                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#E85D43] opacity-75"></span>
+                      <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#E85D43]"></span>
                     </span>
-                    <span>{lastMessage}</span>
-                  </div>
+                    Live Speech-To-Text
+                  </span>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-800 text-amber-300 border border-slate-700">
+                    {detectLanguage(interimTranscript) === 'hindi' ? '🇮🇳 HINDI' : detectLanguage(interimTranscript) === 'hinglish' ? '🇮🇳 HINGLISH' : '🇬🇧 ENGLISH'}
+                  </span>
+                </div>
+                <p className="text-sm font-semibold text-white tracking-wide break-words">
+                  "{interimTranscript}..."
+                </p>
+              </div>
+            )}
+
+            {/* Conversation Dialogue History */}
+            <div 
+              ref={chatScrollRef}
+              className="space-y-2.5 max-h-52 overflow-y-auto pr-1 scroll-smooth"
+            >
+              {turns.length === 0 && !interimTranscript && (
+                <div className="p-3 rounded-xl bg-slate-900/60 border border-slate-800 text-center text-slate-400 space-y-1">
+                  <p className="text-xs font-medium text-slate-300">
+                    🎙️ Speak in Hindi or English, or say <strong>"Hey Jarvis"</strong>
+                  </p>
+                  <p className="text-[11px] text-slate-400">
+                    Try: <em>"Ramesh ne 500 diye"</em> or <em>"Add 1000 to Ramesh's account"</em>
+                  </p>
                 </div>
               )}
+
+              {turns.map((t, idx) => (
+                <div key={idx} className="space-y-1">
+                  {t.role === 'user' ? (
+                    <div className="flex items-start gap-2 p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 text-slate-200">
+                      <div className="w-5 h-5 rounded-md bg-[#E85D43]/20 flex items-center justify-center shrink-0 mt-0.5">
+                        <User size={13} className="text-[#E85D43]" />
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-1 mb-0.5">
+                          <span className="font-extrabold text-[#E85D43] text-[10px] uppercase tracking-wider">
+                            You
+                          </span>
+                          {t.lang && (
+                            <span className="text-[9px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-400 border border-slate-700 font-mono">
+                              {t.lang.toUpperCase()}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-white leading-relaxed break-words font-medium">
+                          {t.text}
+                        </p>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-start gap-2 p-2.5 rounded-xl bg-emerald-950/40 border border-emerald-800/50 text-emerald-200">
+                      <div className="w-5 h-5 rounded-md bg-emerald-500/20 flex items-center justify-center shrink-0 mt-0.5">
+                        <Bot size={13} className="text-emerald-400" />
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-1 mb-0.5">
+                          <span className="font-extrabold text-emerald-400 text-[10px] uppercase tracking-wider flex items-center gap-1">
+                            Jarvis
+                          </span>
+                          {t.lang && (
+                            <span className="text-[9px] px-1.5 py-0.2 rounded bg-emerald-900/50 text-emerald-300 border border-emerald-700/60 font-mono">
+                              {t.lang.toUpperCase()}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-emerald-100 leading-relaxed break-words">
+                          {t.text}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ))}
             </div>
 
             {/* Error & Compulsory Permission Prompt */}
@@ -700,7 +902,7 @@ export const JarvisHUD: React.FC<JarvisHUDProps> = () => {
               </div>
             )}
 
-            {/* Quick Voice Test Prompts (Uses the exact same semantic/action pipeline as spoken English) */}
+            {/* Quick Voice Test Prompts (Supports both Hindi & English) */}
             <div className="pt-2 border-t border-slate-800/80">
               <button
                 type="button"
@@ -709,28 +911,31 @@ export const JarvisHUD: React.FC<JarvisHUDProps> = () => {
               >
                 <span className="flex items-center gap-1.5">
                   <SlidersHorizontal size={11} />
-                  <span>Test English Commands</span>
+                  <span>Test Voice Commands (Hindi &amp; English)</span>
                 </span>
                 <span>{showDevTestMode ? 'Hide ▲' : 'Show ▼'}</span>
               </button>
 
               {showDevTestMode && (
-                <div className="mt-2 space-y-2 animate-in fade-in duration-200">
+                <div className="mt-2 space-y-2.5 animate-in fade-in duration-200">
+                  {/* Hindi Commands */}
                   <div>
-                    <span className="text-[10px] font-bold text-slate-400 block mb-1 uppercase tracking-wider">Customers &amp; Receivables:</span>
+                    <span className="text-[10px] font-bold text-amber-300 block mb-1 uppercase tracking-wider">
+                      🇮🇳 Hindi Commands:
+                    </span>
                     <div className="flex flex-wrap gap-1">
                       {[
-                        'Create a customer called Ramesh.',
-                        'Add a thousand to his account.',
-                        'I need to collect another 500 from Ramesh.',
-                        'Ramesh owes me 750.',
-                        'Create Ramesh as a customer and add 1000 to his account.',
+                        'रमेश ने 750 रुपये दिए',
+                        'रमेश के खाते में 1000 रुपये लिख लो',
+                        'रमेश का बकाया कितना है?',
+                        'हाँ, सेव कर दो',
+                        'रद्द कर दो',
                       ].map((phrase, i) => (
                         <button
                           key={i}
                           type="button"
                           onClick={() => handleSimulateUtterance(phrase)}
-                          className="text-[10.5px] px-2 py-0.5 rounded-lg bg-slate-800/90 hover:bg-[#E85D43] text-slate-200 hover:text-white transition-colors cursor-pointer"
+                          className="text-[10.5px] px-2 py-0.5 rounded-lg bg-slate-800/90 hover:bg-emerald-600 text-slate-200 hover:text-white transition-colors cursor-pointer"
                         >
                           "{phrase}"
                         </button>
@@ -738,13 +943,16 @@ export const JarvisHUD: React.FC<JarvisHUDProps> = () => {
                     </div>
                   </div>
 
+                  {/* English Commands */}
                   <div>
-                    <span className="text-[10px] font-bold text-slate-400 block mb-1 uppercase tracking-wider">Queries, Navigation &amp; Confirmation:</span>
+                    <span className="text-[10px] font-bold text-sky-300 block mb-1 uppercase tracking-wider">
+                      🇬🇧 English Commands:
+                    </span>
                     <div className="flex flex-wrap gap-1">
                       {[
+                        'Ramesh owes me 750.',
+                        'Add a thousand to his account.',
                         'Show me how much Ramesh still owes.',
-                        "Show me Ramesh's latest transaction.",
-                        'Show me the customer tab.',
                         'Actually make that 1500.',
                         'Yes, save it.',
                         'Cancel that.',

@@ -2,15 +2,25 @@ import { Product, StockMovement } from '../types';
 import { apiRequest } from './apiClient';
 import { sampleProducts } from '../data/mockData';
 
-export async function fetchProducts(): Promise<Product[]> {
+export async function fetchProducts(state?: 'clean' | 'populated'): Promise<Product[]> {
   try {
-    const res = await apiRequest<{ products: Product[] }>('/api/products');
+    const url = state ? `/api/products?state=${state}` : '/api/products';
+    const res = await apiRequest<{ products: Product[] }>(url);
     if (res?.products && Array.isArray(res.products)) {
-      localStorage.setItem('notibook_products', JSON.stringify(res.products));
+      if (state === 'clean') {
+        localStorage.setItem('notibook_clean_products', JSON.stringify(res.products));
+      } else {
+        localStorage.setItem('notibook_populated_products', JSON.stringify(res.products));
+        localStorage.setItem('notibook_products', JSON.stringify(res.products));
+      }
       return res.products;
     }
   } catch {}
-  const saved = localStorage.getItem('notibook_products');
+  if (state === 'clean') {
+    const cleanSaved = localStorage.getItem('notibook_clean_products');
+    return cleanSaved ? JSON.parse(cleanSaved) : [];
+  }
+  const saved = localStorage.getItem('notibook_populated_products') || localStorage.getItem('notibook_products');
   return saved ? JSON.parse(saved) : sampleProducts;
 }
 

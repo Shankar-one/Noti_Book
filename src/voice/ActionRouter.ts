@@ -39,7 +39,7 @@ import {
   fetchBusinessSummary, 
   BusinessSummary 
 } from '../api/reports';
-import { UserLanguage, formatLocalizedResponse, cleanPartyOrCustomerName } from './LanguageUtils';
+import { UserLanguage, formatLocalizedResponse, cleanPartyOrCustomerName, getBalanceDisplayInfo } from './LanguageUtils';
 import { resolveCustomerAgainstDatabase, cleanExtractedCustomerName } from './CustomerResolver';
 
 export type NavigationTarget = 
@@ -71,6 +71,10 @@ export interface ActionRouterCallbacks {
   onTransactionDeleted?: (txId: string, updatedCustomer?: Customer) => void;
   onInvoiceCreated?: (invoice: Invoice) => void;
   onProductsUpdated?: (products: Product[]) => void;
+  onAddToBill?: (items: Array<{ name: string; qty: number; price?: number; productId?: string; availableStock?: number }>, customerName?: string) => void;
+  onUpdateBillItem?: (targetName: string, newQty?: number, deltaQty?: number) => void;
+  onRemoveFromBill?: (targetName: string) => void;
+  onClearBill?: () => void;
   onRefreshData?: () => void;
 }
 
@@ -103,6 +107,56 @@ export class ActionRouter {
 
   public notifyRefreshData() {
     this.callbacks.onRefreshData?.();
+  }
+
+  public notifyAddToBill(items: any[], customerName?: string) {
+    // Switch tab first (async React state update)
+    this.callbacks.onAddToBill?.(items, customerName);
+    if (typeof window !== 'undefined') {
+      // Delay event dispatch so React has time to re-render and mount BillingSubtab
+      // before the event fires. Without the delay, BillingSubtab may not be mounted
+      // yet (it's on a hidden tab) and the CustomEvent is lost.
+      const fireEvent = () => {
+        window.dispatchEvent(new CustomEvent('notibook:billing-action', {
+          detail: { action: 'ADD_ITEMS', items, customerName }
+        }));
+      };
+      // If BillingSubtab is already mounted (same tab), fire immediately.
+      // Otherwise wait 350ms for React to switch tab and mount the component.
+      const billingTabReady = document.querySelector('[data-billing-subtab="true"]');
+      if (billingTabReady) {
+        fireEvent();
+      } else {
+        setTimeout(fireEvent, 350);
+      }
+    }
+  }
+
+  public notifyUpdateBillItem(targetName: string, newQty?: number, deltaQty?: number) {
+    this.callbacks.onUpdateBillItem?.(targetName, newQty, deltaQty);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('notibook:billing-action', {
+        detail: { action: 'UPDATE_QTY', targetName, newQty, deltaQty }
+      }));
+    }
+  }
+
+  public notifyRemoveFromBill(targetName: string, removeQty?: number, removeAll?: boolean) {
+    this.callbacks.onRemoveFromBill?.(targetName);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('notibook:billing-action', {
+        detail: { action: 'REMOVE_ITEM', targetName, removeQty, removeAll }
+      }));
+    }
+  }
+
+  public notifyClearBill() {
+    this.callbacks.onClearBill?.();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('notibook:billing-action', {
+        detail: { action: 'CLEAR_BILL' }
+      }));
+    }
   }
 
   // 1. Get Balance
@@ -237,17 +291,25 @@ export class ActionRouter {
 
     let responseText = '';
     if (finalCustomer) {
+      const balDisplay = getBalanceDisplayInfo(
+        previousBalance,
+        newBalance,
+        finalCustomer.name,
+        isCredit ? 'RECORD_PAYMENT_RECEIVED' : 'ADD_RECEIVABLE',
+        lang === 'hindi' ? 'hindi' : 'english'
+      );
+
       if (isCredit) {
         responseText = formatLocalizedResponse(lang, {
-          hindi: `${finalCustomer.name} से ₹${amount.toLocaleString('en-IN')} प्राप्त हो गए। अब उनके खाते में ₹${newBalance.toLocaleString('en-IN')} बाकी हैं।${newBalance <= 0 ? ' खाता चुकता हो गया है।' : ''}`,
-          hinglish: `${finalCustomer.name} se ₹${amount.toLocaleString('en-IN')} receive ho gaye. Ab unke khate mein ₹${newBalance.toLocaleString('en-IN')} baaki hain.${newBalance <= 0 ? ' Khata settled ho gaya hai.' : ''}`,
-          english: `Received ₹${amount.toLocaleString('en-IN')} from ${finalCustomer.name}. Their outstanding balance is now ₹${newBalance.toLocaleString('en-IN')}.${newBalance <= 0 ? ' Account is fully settled.' : ''}`,
+          hindi: `${finalCustomer.name} से ₹${amount.toLocaleString('en-IN')} प्राप्त हो गए। ${balDisplay.statusSummary}`,
+          hinglish: `${finalCustomer.name} se ₹${amount.toLocaleString('en-IN')} receive ho gaye. ${balDisplay.statusSummary}`,
+          english: `Received ₹${amount.toLocaleString('en-IN')} from ${finalCustomer.name}. ${balDisplay.statusSummary}`,
         });
       } else {
         responseText = formatLocalizedResponse(lang, {
-          hindi: `${finalCustomer.name} के खाते में ₹${amount.toLocaleString('en-IN')} उधार लिख दिए हैं। अब उनका कुल बकाया ₹${newBalance.toLocaleString('en-IN')} है।`,
-          hinglish: `${finalCustomer.name} ke account mein ₹${amount.toLocaleString('en-IN')} udhar likh diye hain. Ab unka total balance ₹${newBalance.toLocaleString('en-IN')} hai.`,
-          english: `Recorded ₹${amount.toLocaleString('en-IN')} credit for ${finalCustomer.name}. Total balance is now ₹${newBalance.toLocaleString('en-IN')}.`,
+          hindi: `${finalCustomer.name} के खाते में ₹${amount.toLocaleString('en-IN')} उधार लिख दिए हैं। ${balDisplay.statusSummary}`,
+          hinglish: `${finalCustomer.name} ke account mein ₹${amount.toLocaleString('en-IN')} udhar likh diye hain. ${balDisplay.statusSummary}`,
+          english: `Recorded ₹${amount.toLocaleString('en-IN')} credit for ${finalCustomer.name}. ${balDisplay.statusSummary}`,
         });
       }
     } else {
@@ -425,15 +487,23 @@ export class ActionRouter {
       this.callbacks.onRefreshData();
     }
 
+    const balDisplay = customer ? getBalanceDisplayInfo(
+      previousBalance,
+      newBalance,
+      customer.name,
+      isIncome ? 'RECORD_PAYMENT_RECEIVED' : 'ADD_PAYMENT_GIVEN',
+      lang === 'hindi' ? 'hindi' : 'english'
+    ) : null;
+
     const responseText = formatLocalizedResponse(lang, {
       hindi: isIncome
-        ? `${partyName} से ₹${amount.toLocaleString('en-IN')} ${paymentMethod} द्वारा प्राप्त हुए।${customer ? ` पहले बकाया ₹${previousBalance.toLocaleString('en-IN')} था, अब नया बकाया ₹${newBalance.toLocaleString('en-IN')} है।${newBalance <= 0 ? ' खाता चुकता हो गया है।' : ''}` : ''}`
+        ? `${partyName} से ₹${amount.toLocaleString('en-IN')} ${paymentMethod} द्वारा प्राप्त हुए। ${balDisplay ? balDisplay.statusSummary : ''}`
         : `${partyName} को ₹${amount.toLocaleString('en-IN')} ${paymentMethod} द्वारा भुगतान कर दिया गया है।`,
       hinglish: isIncome
-        ? `${partyName} se ₹${amount.toLocaleString('en-IN')} ${paymentMethod} se receive ho gaye.${customer ? ` Pehle balance ₹${previousBalance.toLocaleString('en-IN')} tha, ab naya balance ₹${newBalance.toLocaleString('en-IN')} hai.${newBalance <= 0 ? ' Khata settled ho gaya hai.' : ''}` : ''}`
+        ? `${partyName} se ₹${amount.toLocaleString('en-IN')} ${paymentMethod} se receive ho gaye. ${balDisplay ? balDisplay.statusSummary : ''}`
         : `${partyName} ko ₹${amount.toLocaleString('en-IN')} ${paymentMethod} se payment sent kar diya.`,
       english: isIncome
-        ? `Received ₹${amount.toLocaleString('en-IN')} from ${partyName} via ${paymentMethod}.${customer ? ` Previous balance was ₹${previousBalance.toLocaleString('en-IN')}, new balance is ₹${newBalance.toLocaleString('en-IN')}.${newBalance <= 0 ? ' Account is fully settled.' : ''}` : ''}`
+        ? `Received ₹${amount.toLocaleString('en-IN')} from ${partyName} via ${paymentMethod}. ${balDisplay ? balDisplay.statusSummary : ''}`
         : `Sent ₹${amount.toLocaleString('en-IN')} payment to ${partyName} via ${paymentMethod}.`,
     });
 

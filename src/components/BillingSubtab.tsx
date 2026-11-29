@@ -22,6 +22,8 @@ import {
 } from 'lucide-react';
 import { BillItem, Customer, Invoice, PaymentMethod, Product, ShopSettings } from '../types';
 import { parseBusinessCommand } from '../utils/aiCommandParser';
+import { matchProductInCatalogue, extractSignificantTokens } from '../utils/catalogueMatcher';
+import { voiceSession } from '../voice';
 
 interface BillingSubtabProps {
   settings: ShopSettings;
@@ -242,6 +244,58 @@ export const BillingSubtab: React.FC<BillingSubtabProps> = ({
     setTimeout(() => setCommandFeedback(null), 5000);
   };
 
+  // Helper to accurately match a spoken or typed product query against current draft bill items
+  const findBillItemIndex = (items: BillItem[], targetQuery: string): number => {
+    if (!targetQuery || items.length === 0) return -1;
+    const targetLower = targetQuery.toLowerCase().trim();
+    const targetTokens = extractSignificantTokens(targetLower);
+    const matchedProd = matchProductInCatalogue(targetLower, products)?.product;
+
+    // 1. By catalogue product ID or exact product name match
+    if (matchedProd) {
+      const idx = items.findIndex(it =>
+        (it.productId && it.productId === matchedProd.id) ||
+        it.name.toLowerCase() === matchedProd.name.toLowerCase()
+      );
+      if (idx !== -1) return idx;
+    }
+
+    // 2. Exact or substring match on item name
+    const subIdx = items.findIndex(it => {
+      const nameLower = it.name.toLowerCase();
+      return nameLower === targetLower || nameLower.includes(targetLower) || targetLower.includes(nameLower);
+    });
+    if (subIdx !== -1) return subIdx;
+
+    // 3. All significant tokens from target query match item name
+    if (targetTokens.length > 0) {
+      const tokIdx = items.findIndex(it => {
+        const nameLower = it.name.toLowerCase();
+        return targetTokens.every(tk => nameLower.includes(tk));
+      });
+      if (tokIdx !== -1) return tokIdx;
+    }
+
+    // 4. Token overlap
+    if (targetTokens.length > 0) {
+      let bestIdx = -1;
+      let bestCount = 0;
+      items.forEach((it, idx) => {
+        const nameLower = it.name.toLowerCase();
+        const count = targetTokens.filter(tk => nameLower.includes(tk)).length;
+        if (count > bestCount) {
+          bestCount = count;
+          bestIdx = idx;
+        }
+      });
+      if (bestIdx !== -1 && bestCount / targetTokens.length >= 0.5) {
+        return bestIdx;
+      }
+    }
+
+    return -1;
+  };
+
   // Command executor
   const handleExecuteCommand = (text: string) => {
     if (!text.trim()) return;
@@ -261,7 +315,7 @@ export const BillingSubtab: React.FC<BillingSubtabProps> = ({
         setBillCustomer(result.data.customerName);
       }
       for (const item of result.data.items) {
-        const prod = products.find(p => p.name.toLowerCase().includes(item.name.toLowerCase()));
+        const prod = products.find(p => (item.productId && p.id === item.productId) || p.name.toLowerCase().includes(item.name.toLowerCase()));
         if (prod) {
           if (prod.stockQty <= 0) {
             setStockWarning(`"${prod.name}" is OUT OF STOCK. Cannot add.`);
@@ -273,63 +327,269 @@ export const BillingSubtab: React.FC<BillingSubtabProps> = ({
         }
       }
 
-      const newItems: BillItem[] = result.data.items.map((item, idx) => {
-        const prod = products.find(p => p.name.toLowerCase().includes(item.name.toLowerCase()));
-        return {
-          id: `draft-item-${Date.now()}-${idx}`,
-          name: prod ? prod.name : item.name,
-          qty: item.qty,
-          price: prod ? prod.sellPrice : item.price,
-          total: item.qty * (prod ? prod.sellPrice : item.price),
-          productId: prod?.id,
-          availableStock: prod ? prod.stockQty : 99,
-        };
+      setBillItems(prev => {
+        let updated = [...prev];
+        for (let idx = 0; idx < (result.data?.items || []).length; idx++) {
+          const item = result.data!.items![idx];
+          const prod = products.find(p => (item.productId && p.id === item.productId) || p.name.toLowerCase().includes(item.name.toLowerCase()));
+          const finalName = prod ? prod.name : item.name;
+          const finalPrice = prod ? prod.sellPrice : item.price;
+          const finalStock = prod ? prod.stockQty : (item.availableStock || 99);
+          const finalProdId = prod?.id || item.productId;
+
+          const existingIdx = updated.findIndex(bi => 
+            (finalProdId && bi.productId === finalProdId) || 
+            bi.name.toLowerCase() === finalName.toLowerCase()
+          );
+
+          if (existingIdx !== -1) {
+            const current = updated[existingIdx];
+            const newQty = current.qty + item.qty;
+            updated[existingIdx] = {
+              ...current,
+              qty: newQty,
+              total: newQty * current.price,
+            };
+          } else {
+            updated.push({
+              id: `draft-item-${Date.now()}-${idx}`,
+              name: finalName,
+              qty: item.qty,
+              price: finalPrice,
+              total: item.qty * finalPrice,
+              productId: finalProdId,
+              availableStock: finalStock,
+            });
+          }
+        }
+        return updated;
       });
-      setBillItems(prev => [...prev, ...newItems]);
+    } else if (result.action === 'update_bill_item') {
+      const targetQuery = result.data?.targetProductName || '';
+      const reqNewQty = result.data?.newQty;
+      const reqDeltaQty = result.data?.deltaQty;
+
+      setBillItems(prev => {
+        const itemIdx = findBillItemIndex(prev, targetQuery);
+        if (itemIdx === -1) return prev;
+        const current = prev[itemIdx];
+        let finalQty = current.qty;
+        if (reqDeltaQty !== undefined) {
+          finalQty = Math.max(1, current.qty + reqDeltaQty);
+        } else if (reqNewQty !== undefined) {
+          finalQty = Math.max(1, reqNewQty);
+        }
+        const updated = [...prev];
+        updated[itemIdx] = {
+          ...current,
+          qty: finalQty,
+          total: finalQty * current.price,
+        };
+        return updated;
+      });
+    } else if (result.action === 'remove_from_bill' && result.data?.targetProductName) {
+      const targetQuery = result.data.targetProductName;
+      const removeQty = result.data.removeQty;
+      const removeAll = result.data.removeAll || !removeQty;
+
+      setBillItems(prev => {
+        const itemIdx = findBillItemIndex(prev, targetQuery);
+        if (itemIdx === -1) return prev;
+        const current = prev[itemIdx];
+
+        if (removeAll || !removeQty) {
+          return prev.filter((_, idx) => idx !== itemIdx);
+        }
+
+        if (removeQty > current.qty) {
+          setStockWarning(`Cannot remove ${removeQty} "${current.name}". Bill only has ${current.qty}.`);
+          setTimeout(() => setStockWarning(null), 4000);
+          return prev;
+        }
+
+        if (removeQty === current.qty) {
+          return prev.filter((_, idx) => idx !== itemIdx);
+        }
+
+        const newQty = current.qty - removeQty;
+        const updated = [...prev];
+        updated[itemIdx] = {
+          ...current,
+          qty: newQty,
+          total: newQty * current.price,
+        };
+        return updated;
+      });
+    } else if (result.action === 'clear_bill') {
+      setBillItems([]);
     }
 
     setCommandText('');
     setTimeout(() => setCommandFeedback(null), 4000);
   };
 
-  // Web Speech recognition for inline mic
+  // Listen to global billing actions triggered from Jarvis HUD or voice engine
+  useEffect(() => {
+    const handleGlobalBillingAction = (e: any) => {
+      const detail = e.detail;
+      if (!detail) return;
+      if (detail.action === 'ADD_ITEMS' && detail.items) {
+        if (detail.customerName) setBillCustomer(detail.customerName);
+        setBillItems(prev => {
+          let updated = [...prev];
+          for (let idx = 0; idx < detail.items.length; idx++) {
+            const it = detail.items[idx];
+            const prod = products.find(p => (it.productId && p.id === it.productId) || p.name.toLowerCase().includes(it.name.toLowerCase()));
+            const finalName = prod ? prod.name : it.name;
+            const finalPrice = prod ? prod.sellPrice : (it.price || 100);
+            const finalStock = prod ? prod.stockQty : (it.availableStock || 99);
+            const finalProdId = prod?.id || it.productId;
+
+            const existingIdx = updated.findIndex(bi => 
+              (finalProdId && bi.productId === finalProdId) || 
+              bi.name.toLowerCase() === finalName.toLowerCase()
+            );
+
+            if (existingIdx !== -1) {
+              const current = updated[existingIdx];
+              const newQty = current.qty + (it.qty || it.requestedQty || 1);
+              updated[existingIdx] = {
+                ...current,
+                qty: newQty,
+                total: newQty * current.price,
+              };
+            } else {
+              const qty = it.qty || it.requestedQty || 1;
+              updated.push({
+                id: `draft-item-${Date.now()}-${idx}`,
+                name: finalName,
+                qty,
+                price: finalPrice,
+                total: qty * finalPrice,
+                productId: finalProdId,
+                availableStock: finalStock,
+              });
+            }
+          }
+          return updated;
+        });
+        setCommandFeedback(`Added ${detail.items.length} item(s) to the bill`);
+        setTimeout(() => setCommandFeedback(null), 4000);
+      } else if (detail.action === 'UPDATE_QTY') {
+        const target = detail.targetName || '';
+        const reqNewQty = detail.newQty;
+        const reqDeltaQty = detail.deltaQty;
+
+        setBillItems(prev => {
+          const itemIdx = findBillItemIndex(prev, target);
+          if (itemIdx === -1) {
+            setCommandFeedback(`Could not find "${target}" in draft bill`);
+            setTimeout(() => setCommandFeedback(null), 4000);
+            return prev;
+          }
+
+          const current = prev[itemIdx];
+          let finalQty = current.qty;
+          if (reqDeltaQty !== undefined) {
+            finalQty = Math.max(1, current.qty + reqDeltaQty);
+          } else if (reqNewQty !== undefined) {
+            finalQty = Math.max(1, reqNewQty);
+          }
+
+          const updated = [...prev];
+          updated[itemIdx] = {
+            ...current,
+            qty: finalQty,
+            total: finalQty * current.price,
+          };
+
+          if (reqDeltaQty !== undefined) {
+            if (reqDeltaQty > 0) {
+              setCommandFeedback(`Increased ${current.name} quantity to ${finalQty} (+${reqDeltaQty})`);
+            } else {
+              setCommandFeedback(`Reduced ${current.name} quantity to ${finalQty} (${reqDeltaQty})`);
+            }
+          } else {
+            setCommandFeedback(`Updated ${current.name} quantity to ${finalQty}`);
+          }
+          setTimeout(() => setCommandFeedback(null), 4000);
+          return updated;
+        });
+      } else if (detail.action === 'REMOVE_ITEM' && detail.targetName) {
+        const target = detail.targetName;
+        const removeQty = detail.removeQty;
+        const removeAll = detail.removeAll || !removeQty;
+
+        setBillItems(prev => {
+          const itemIdx = findBillItemIndex(prev, target);
+          if (itemIdx === -1) {
+            setCommandFeedback(`Could not find "${target}" in draft bill`);
+            setTimeout(() => setCommandFeedback(null), 4000);
+            return prev;
+          }
+          const current = prev[itemIdx];
+
+          if (removeAll || !removeQty) {
+            setCommandFeedback(`Removed ${current.name} from the bill`);
+            setTimeout(() => setCommandFeedback(null), 4000);
+            return prev.filter((_, idx) => idx !== itemIdx);
+          }
+
+          if (removeQty > current.qty) {
+            setStockWarning(`Cannot remove ${removeQty} "${current.name}". Bill only has ${current.qty}.`);
+            setTimeout(() => setStockWarning(null), 4000);
+            return prev;
+          }
+
+          if (removeQty === current.qty) {
+            setCommandFeedback(`Removed ${current.name} from the bill`);
+            setTimeout(() => setCommandFeedback(null), 4000);
+            return prev.filter((_, idx) => idx !== itemIdx);
+          }
+
+          const newQty = current.qty - removeQty;
+          const updated = [...prev];
+          updated[itemIdx] = {
+            ...current,
+            qty: newQty,
+            total: newQty * current.price,
+          };
+          setCommandFeedback(`Reduced ${current.name} quantity to ${newQty}`);
+          setTimeout(() => setCommandFeedback(null), 4000);
+          return updated;
+        });
+      } else if (detail.action === 'CLEAR_BILL') {
+        setBillItems([]);
+        setCommandFeedback('Cleared bill');
+        setTimeout(() => setCommandFeedback(null), 4000);
+      }
+    };
+
+    window.addEventListener('notibook:billing-action', handleGlobalBillingAction);
+    return () => window.removeEventListener('notibook:billing-action', handleGlobalBillingAction);
+  }, [products]);
+
+  // Synchronize billing input with real-time Sarvam AI voice session
+  useEffect(() => {
+    const unsub = voiceSession.subscribe({
+      onStateChange: (state) => {
+        setIsListening(state === 'LISTENING');
+      },
+      onInterimTranscript: (text) => {
+        if (text) setCommandText(text);
+      },
+      onTranscript: (turn) => {
+        if (turn.role === 'user' && turn.text) {
+          setCommandText(turn.text);
+        }
+      },
+    });
+    return () => unsub();
+  }, []);
+
+  // Web Speech & Sarvam AI recognition for inline mic
   const handleToggleMic = () => {
-    const SpeechRecognition = (window as unknown as { SpeechRecognition?: any; webkitSpeechRecognition?: any }).SpeechRecognition ||
-      (window as unknown as { SpeechRecognition?: any; webkitSpeechRecognition?: any }).webkitSpeechRecognition;
-
-    if (!SpeechRecognition) {
-      setCommandText('Ramesh ko 5 Pepsi aur 2 Coca-Cola becha');
-      handleExecuteCommand('Ramesh ko 5 Pepsi aur 2 Coca-Cola becha');
-      return;
-    }
-
-    if (isListening) {
-      setIsListening(false);
-      return;
-    }
-
-    try {
-      const recognition = new SpeechRecognition();
-      recognition.continuous = false;
-      recognition.interimResults = false;
-      recognition.lang = selectedLanguage === 'Hindi / Hinglish' ? 'hi-IN' : 'en-IN';
-
-      recognition.onstart = () => setIsListening(true);
-      recognition.onresult = (event: any) => {
-        const transcript = event.results[0][0].transcript;
-        setCommandText(transcript);
-        handleExecuteCommand(transcript);
-        setIsListening(false);
-      };
-      recognition.onerror = () => setIsListening(false);
-      recognition.onend = () => setIsListening(false);
-
-      recognition.start();
-    } catch {
-      setIsListening(false);
-      setCommandText('Ramesh ko 5 Pepsi aur 2 Coca-Cola becha');
-      handleExecuteCommand('Ramesh ko 5 Pepsi aur 2 Coca-Cola becha');
-    }
+    void voiceSession.toggle();
   };
 
   // Finalize current bill (Requirement 6: Atomic Transaction Confirmation)
@@ -397,7 +657,7 @@ export const BillingSubtab: React.FC<BillingSubtabProps> = ({
   });
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6" data-billing-subtab="true">
       
       {/* Stock warning banner if stock violated */}
       {stockWarning && (

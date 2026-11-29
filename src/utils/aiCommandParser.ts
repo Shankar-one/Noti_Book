@@ -1,11 +1,14 @@
 import { Product, Customer } from '../types';
+import { parseBillingVoiceIntent } from './catalogueMatcher';
 
 export interface ParsedCommandResult {
-  action: 'add_to_bill' | 'set_customer' | 'set_discount' | 'set_tax' | 'set_payment' | 'add_expense' | 'customer_payment' | 'add_customer' | 'unknown';
+  action: 'add_to_bill' | 'update_bill_item' | 'remove_from_bill' | 'clear_bill' | 'set_customer' | 'set_discount' | 'set_tax' | 'set_payment' | 'add_expense' | 'customer_payment' | 'add_customer' | 'unknown';
   message: string;
   data?: {
     customerName?: string;
-    items?: Array<{ name: string; qty: number; price: number }>;
+    items?: Array<{ name: string; qty: number; price: number; productId?: string; availableStock?: number }>;
+    targetProductName?: string;
+    newQty?: number;
     discountPercent?: number;
     taxPercent?: number;
     paymentMode?: 'Cash' | 'UPI' | 'Credit' | 'Bank Transfer';
@@ -107,76 +110,69 @@ export function parseBusinessCommand(
     };
   }
 
-  // 7. Add Items / Bilingual bill:
-  // e.g. "Add 3 notebook and 2 pen" or "Rahul ko 3 notebook aur 2 pen becha"
-  const items: Array<{ name: string; qty: number; price: number }> = [];
-  let extractedCustomer: string | undefined;
+  // 7. Advanced Billing & Catalogue Matcher (handles multi-items, Hinglish, quantities, adjustments, removals)
+  const billingVoiceResult = parseBillingVoiceIntent(text, catalogProducts);
 
-  // Check if starts with person: e.g. "Rahul ko 3 notebook aur 2 pen becha"
-  const hinglishMatch = lower.match(/^([a-z\s]+)\s+ko\s+(.+)\s+bech[aa]/i);
-  let itemString = lower;
-  if (hinglishMatch) {
-    extractedCustomer = hinglishMatch[1].trim();
-    itemString = hinglishMatch[2].trim();
-  }
-
-  // Split clauses by 'and', 'aur', ',', '&', '+'
-  const chunks = itemString.split(/(?:and|aur|,|\+)/i);
-
-  for (const chunk of chunks) {
-    const cleanChunk = chunk.replace(/^(add|give|daal|becha|sold)\s+/i, '').trim();
-    const itemMatch = cleanChunk.match(/(\d+)\s+([a-zA-Z0-9\s\-]+?)(?:\s+(?:at|rate|price|ke|ka)\s*(?:rs\.?|₹)?\s*(\d+))?$/i);
-    
-    if (itemMatch) {
-      const qty = parseInt(itemMatch[1], 10);
-      let rawName = itemMatch[2].trim().replace(/\s+(becha|sold)$/i, '');
-      let price = itemMatch[3] ? parseFloat(itemMatch[3]) : 0;
-
-      // Find best match in catalog
-      const foundProduct = catalogProducts.find(p => 
-        p.name.toLowerCase().includes(rawName.toLowerCase()) || 
-        rawName.toLowerCase().includes(p.name.toLowerCase().split(' ')[0])
-      );
-
-      if (foundProduct) {
-        rawName = foundProduct.name;
-        if (!price) price = foundProduct.sellPrice;
-      } else {
-        // Fallback default prices based on keywords
-        if (!price) {
-          if (rawName.includes('notebook')) price = 90;
-          else if (rawName.includes('pen')) price = 20;
-          else if (rawName.includes('paint')) price = 450;
-          else if (rawName.includes('roller')) price = 240;
-          else if (rawName.includes('putty')) price = 890;
-          else if (rawName.includes('brush')) price = 80;
-          else price = 100;
-        }
-      }
-
-      if (qty > 0 && rawName) {
-        items.push({
-          name: rawName.charAt(0).toUpperCase() + rawName.slice(1),
-          qty,
-          price
-        });
-      }
-    }
-  }
-
-  if (items.length > 0) {
+  if (billingVoiceResult.action === 'ADD_ITEMS' && billingVoiceResult.items && billingVoiceResult.items.length > 0) {
+    const items = billingVoiceResult.items.map(m => ({
+      name: m.product.name,
+      qty: m.requestedQty,
+      price: m.product.sellPrice,
+      productId: m.product.id,
+      availableStock: m.product.stockQty,
+    }));
+    const namesSummary = items.map(i => `${i.qty} ${i.name}`).join(', ');
     return {
       action: 'add_to_bill',
-      message: `Added ${items.length} items to bill${extractedCustomer ? ` for ${extractedCustomer}` : ''}`,
+      message: `Added to bill: ${namesSummary}`,
+      data: { items }
+    };
+  }
+
+  if (billingVoiceResult.action === 'UPDATE_QTY' && (billingVoiceResult.newQty !== undefined || billingVoiceResult.deltaQty !== undefined)) {
+    const isDelta = billingVoiceResult.deltaQty !== undefined;
+    const msg = isDelta
+      ? (billingVoiceResult.deltaQty! > 0
+        ? `Increased ${billingVoiceResult.targetProductName || 'item'} quantity by ${billingVoiceResult.deltaQty}`
+        : `Reduced ${billingVoiceResult.targetProductName || 'item'} quantity by ${Math.abs(billingVoiceResult.deltaQty!)}`)
+      : `Updated ${billingVoiceResult.targetProductName || 'item'} quantity to ${billingVoiceResult.newQty}`;
+
+    return {
+      action: 'update_bill_item',
+      message: msg,
       data: {
-        customerName: extractedCustomer ? (extractedCustomer.charAt(0).toUpperCase() + extractedCustomer.slice(1)) : undefined,
-        items
+        targetProductName: billingVoiceResult.targetProductName,
+        newQty: billingVoiceResult.newQty,
+        deltaQty: billingVoiceResult.deltaQty,
       }
+    };
+  }
+
+  if (billingVoiceResult.action === 'REMOVE_ITEM') {
+    const isSingleOrPartial = billingVoiceResult.removeQty && !billingVoiceResult.removeAll;
+    const msg = isSingleOrPartial
+      ? `Reduced ${billingVoiceResult.targetProductName || 'item'} quantity by ${billingVoiceResult.removeQty}`
+      : `Removed ${billingVoiceResult.targetProductName || 'item'} from bill`;
+    return {
+      action: 'remove_from_bill',
+      message: msg,
+      data: {
+        targetProductName: billingVoiceResult.targetProductName,
+        removeQty: billingVoiceResult.removeQty,
+        removeAll: billingVoiceResult.removeAll,
+      }
+    };
+  }
+
+  if (billingVoiceResult.action === 'CLEAR_BILL') {
+    return {
+      action: 'clear_bill',
+      message: 'Cleared all items from the bill',
     };
   }
 
   return {
     action: 'unknown',
-    message: `Could not recognize command: "${text}". Try "Add 3 notebook and 2 pen" or "Bill for Rahul"`,
+    message: `Command not recognized: "${rawCommand}"`
   };
 }

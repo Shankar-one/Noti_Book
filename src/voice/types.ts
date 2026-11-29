@@ -2,6 +2,8 @@ export type VoiceState =
   | 'IDLE'
   | 'CONNECTING'
   | 'LISTENING'
+  | 'PROCESSING'
+  | 'UNDERSTANDING'
   | 'THINKING'
   | 'SPEAKING'
   | 'WAITING_FOR_CONFIRMATION'
@@ -33,9 +35,14 @@ export type StrictVoiceIntent =
   | 'MODIFY_PENDING'
   | 'END_CONVERSATION'
   | 'CREATE_SALE'
+  | 'ADD_TO_BILL'
+  | 'UPDATE_BILL_ITEM'
+  | 'REMOVE_FROM_BILL'
+  | 'CLEAR_BILL'
   | 'GET_STOCK'
   | 'GET_PRODUCT_PRICE'
   | 'ADJUST_STOCK'
+  | 'CONVERSATIONAL'
   | 'UNKNOWN';
 
 export interface StructuredVoiceInterpretation {
@@ -84,7 +91,13 @@ export interface PendingConfirmation {
   isAdditionToExisting?: boolean;
   existingBalance?: number;
   newBalancePreview?: number;
+  previousBalanceLabel?: string;
+  previousBalanceFormatted?: string;
+  newBalanceLabel?: string;
+  newBalanceFormatted?: string;
+  balanceImpactSummary?: string;
   customerExists?: boolean;
+  billBreakdown?: any[];
   payload: any;
   message: string;
   summaryTitle: string;

@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useEffect } from 'react';
-import { Session, User } from '@supabase/supabase-js';
+import type { Session, User } from '@supabase/supabase-js';
 import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
 import { HomeDashboard } from './components/HomeDashboard';
@@ -25,7 +25,13 @@ import { SalesReturnModal } from './components/SalesReturnModal';
 import { JarvisHUD } from './components/JarvisHUD';
 import { MicrophonePermissionPrompt } from './components/MicrophonePermissionPrompt';
 import { LoginPage } from './components/LoginPage';
-import { getSupabaseSession, subscribeToAuthChanges, signOutUser } from './lib/supabase';
+import { 
+  getSupabaseSession, 
+  subscribeToAuthChanges, 
+  signOutUser, 
+  isSupabaseConfigured,
+  getCachedSession
+} from './lib/supabase';
 import { voiceSession } from './voice';
 import { 
   Customer, 
@@ -51,10 +57,19 @@ import { fetchProducts } from './api/products';
 import { fetchInvoices } from './api/invoices';
 
 export default function App() {
-  // Authentication State
-  const [session, setSession] = useState<Session | null>(null);
-  const [user, setUser] = useState<User | null>(null);
-  const [authLoading, setAuthLoading] = useState<boolean>(true);
+  // Synchronous cached session recovery (both Demo and Supabase session)
+  const cachedAuth = getCachedSession();
+  const [session, setSession] = useState<Session | null>(() => cachedAuth.session);
+  const [user, setUser] = useState<User | null>(() => cachedAuth.user);
+  const [authLoading, setAuthLoading] = useState<boolean>(false);
+  const [authErrorMessage, setAuthErrorMessage] = useState<string | null>(null);
+
+  // Clean any leftover /auth/callback URL path
+  useEffect(() => {
+    if (typeof window !== 'undefined' && (window.location.pathname === '/auth/callback' || window.location.search.includes('code='))) {
+      window.history.replaceState({}, document.title, '/');
+    }
+  }, []);
 
   // Navigation State
   const [activeTab, setActiveTab] = useState<'home' | 'customers' | 'book'>('home');
@@ -62,8 +77,11 @@ export default function App() {
   const [collapsedSidebar, setCollapsedSidebar] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
-  // Display State: Populated vs Empty Clean State
-  const [isPopulatedState, setIsPopulatedState] = useState(true);
+  // Display State: Populated vs Empty Clean State (Persisted)
+  const [isPopulatedState, setIsPopulatedState] = useState<boolean>(() => {
+    const saved = localStorage.getItem('notibook_is_populated_state');
+    return saved !== null ? JSON.parse(saved) : true;
+  });
 
   // Sync state
   const [isSyncing, setIsSyncing] = useState(false);
@@ -90,22 +108,53 @@ export default function App() {
     return saved ? JSON.parse(saved) : sampleTransactions;
   });
 
-  const [products, setProducts] = useState<Product[]>(() => {
-    const saved = localStorage.getItem('notibook_products');
+  // Clean State Product & Stock Movements (initially empty)
+  const [cleanProducts, setCleanProducts] = useState<Product[]>(() => {
+    const saved = localStorage.getItem('notibook_clean_products');
+    return saved ? JSON.parse(saved) : [];
+  });
+  const [cleanStockMovements, setCleanStockMovements] = useState<StockMovement[]>(() => {
+    const saved = localStorage.getItem('notibook_clean_stock_movements');
+    return saved ? JSON.parse(saved) : [];
+  });
+
+  // Populated State Product & Stock Movements (seeded with sample products)
+  const [populatedProducts, setPopulatedProducts] = useState<Product[]>(() => {
+    const saved = localStorage.getItem('notibook_populated_products') || localStorage.getItem('notibook_products');
     return saved ? JSON.parse(saved) : sampleProducts;
   });
-
-  const [invoices, setInvoices] = useState<Invoice[]>(() => {
-    const saved = localStorage.getItem('notibook_invoices');
-    return saved ? JSON.parse(saved) : sampleInvoices;
-  });
-
-  const [stockMovements, setStockMovements] = useState<StockMovement[]>(() => {
-    const saved = localStorage.getItem('notibook_stock_movements');
+  const [populatedStockMovements, setPopulatedStockMovements] = useState<StockMovement[]>(() => {
+    const saved = localStorage.getItem('notibook_populated_stock_movements') || localStorage.getItem('notibook_stock_movements');
     return saved ? JSON.parse(saved) : [
       { id: 'sm-1', productId: 'prod-1', productName: 'Classmate Deluxe Notebook 240p', changeQty: -3, reason: 'SALE', referenceId: '#INV-1001', date: '2024-06-18', finalQty: 85 },
       { id: 'sm-2', productId: 'prod-2', productName: 'Reynolds Ballpoint Pen Blue (Pack of 10)', changeQty: -2, reason: 'SALE', referenceId: '#INV-1001', date: '2024-06-18', finalQty: 40 },
     ];
+  });
+
+  // Active products and stock movements derived from selected display state
+  const products = isPopulatedState ? populatedProducts : cleanProducts;
+  const stockMovements = isPopulatedState ? populatedStockMovements : cleanStockMovements;
+
+  // State-aware setters: updates the active display state's dataset without leaking into the other
+  const setProducts = (updater: Product[] | ((prev: Product[]) => Product[])) => {
+    if (isPopulatedState) {
+      setPopulatedProducts(updater);
+    } else {
+      setCleanProducts(updater);
+    }
+  };
+
+  const setStockMovements = (updater: StockMovement[] | ((prev: StockMovement[]) => StockMovement[])) => {
+    if (isPopulatedState) {
+      setPopulatedStockMovements(updater);
+    } else {
+      setCleanStockMovements(updater);
+    }
+  };
+
+  const [invoices, setInvoices] = useState<Invoice[]>(() => {
+    const saved = localStorage.getItem('notibook_invoices');
+    return saved ? JSON.parse(saved) : sampleInvoices;
   });
 
   // Modal States
@@ -152,8 +201,31 @@ export default function App() {
   }, [transactions]);
 
   useEffect(() => {
-    localStorage.setItem('notibook_products', JSON.stringify(products));
-  }, [products]);
+    localStorage.setItem('notibook_is_populated_state', JSON.stringify(isPopulatedState));
+    fetch('/api/display-state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state: isPopulatedState ? 'populated' : 'clean' }),
+    }).catch(() => {});
+  }, [isPopulatedState]);
+
+  useEffect(() => {
+    localStorage.setItem('notibook_clean_products', JSON.stringify(cleanProducts));
+  }, [cleanProducts]);
+
+  useEffect(() => {
+    localStorage.setItem('notibook_clean_stock_movements', JSON.stringify(cleanStockMovements));
+  }, [cleanStockMovements]);
+
+  useEffect(() => {
+    localStorage.setItem('notibook_populated_products', JSON.stringify(populatedProducts));
+    localStorage.setItem('notibook_products', JSON.stringify(populatedProducts));
+  }, [populatedProducts]);
+
+  useEffect(() => {
+    localStorage.setItem('notibook_populated_stock_movements', JSON.stringify(populatedStockMovements));
+    localStorage.setItem('notibook_stock_movements', JSON.stringify(populatedStockMovements));
+  }, [populatedStockMovements]);
 
   useEffect(() => {
     localStorage.setItem('notibook_invoices', JSON.stringify(invoices));
@@ -168,29 +240,43 @@ export default function App() {
     }
   }, [activeTab, activeBookSubtab, selectedCustomerForLedger]);
 
-  // Initialize and persist Supabase Authentication session
+  // Initialize and persist Authentication session
   useEffect(() => {
     let isMounted = true;
 
     async function initAuth() {
       try {
+        // 1. Check demo session if active
+        const demoAuth = localStorage.getItem('notibook_demo_auth');
+        if (demoAuth) {
+          try {
+            const parsed = JSON.parse(demoAuth);
+            if (parsed?.session) {
+              if (isMounted) {
+                setSession(parsed.session);
+                setUser(parsed.user || null);
+                setAuthLoading(false);
+              }
+              return;
+            }
+          } catch {}
+        }
+
+        if (!isSupabaseConfigured) {
+          if (isMounted) setAuthLoading(false);
+          return;
+        }
+
+        // 2. Retrieve session from Supabase if configured
         const initialSession = await getSupabaseSession();
-        if (isMounted) {
+        if (isMounted && initialSession) {
           setSession(initialSession);
           setUser(initialSession?.user ?? null);
           setAuthLoading(false);
-
-          // Clean up URL if arriving back from OAuth redirect
-          if (
-            window.location.pathname === '/auth/callback' || 
-            window.location.hash.includes('access_token=') || 
-            window.location.search.includes('code=')
-          ) {
-            window.history.replaceState(null, '', '/');
-          }
         }
       } catch (err) {
-        console.warn('[Auth] Session initialization:', err);
+        console.warn('[Auth] Session initialization error:', err);
+      } finally {
         if (isMounted) setAuthLoading(false);
       }
     }
@@ -199,16 +285,19 @@ export default function App() {
 
     const unsubscribe = subscribeToAuthChanges((newSession, newUser) => {
       if (isMounted) {
-        setSession(newSession);
-        setUser(newUser);
-        setAuthLoading(false);
+        // Preserve active demo session
+        const demoAuth = localStorage.getItem('notibook_demo_auth');
+        if (demoAuth) return;
 
-        if (newSession && (
-          window.location.pathname === '/auth/callback' || 
-          window.location.hash.includes('access_token=') ||
-          window.location.search.includes('code=')
-        )) {
-          window.history.replaceState(null, '', '/');
+        if (newSession) {
+          setSession(newSession);
+          setUser(newUser);
+          setAuthLoading(false);
+          setAuthErrorMessage(null);
+        } else {
+          setSession(null);
+          setUser(null);
+          setAuthLoading(false);
         }
       }
     });
@@ -221,10 +310,13 @@ export default function App() {
 
   const handleLogout = async () => {
     try {
+      localStorage.removeItem('notibook_demo_auth');
       await signOutUser();
     } finally {
       setSession(null);
       setUser(null);
+      setAuthErrorMessage(null);
+      setAuthLoading(false);
     }
   };
 
@@ -242,7 +334,7 @@ export default function App() {
         const [apiCust, apiTx, apiProd, apiInv] = await Promise.all([
           fetchCustomers(),
           fetchTransactions(),
-          fetchProducts(),
+          fetchProducts(isPopulatedState ? 'populated' : 'clean'),
           fetchInvoices(),
         ]);
         if (mounted) {
@@ -310,6 +402,14 @@ export default function App() {
         } else if (t.includes('sidebar')) {
           setCollapsedSidebar(prev => !prev);
         }
+      },
+      onAddToBill: (items, customerName) => {
+        setActiveTab('book');
+        setActiveBookSubtab('billing');
+      },
+      onUpdateBillItem: (targetName, newQty, deltaQty) => {
+        setActiveTab('book');
+        setActiveBookSubtab('billing');
       },
       onCustomerUpdated: (cust) => {
         setIsPopulatedState(true);
@@ -575,7 +675,7 @@ export default function App() {
       const [apiCust, apiTx, apiProd, apiInv] = await Promise.all([
         fetchCustomers(),
         fetchTransactions(),
-        fetchProducts(),
+        fetchProducts(isPopulatedState ? 'populated' : 'clean'),
         fetchInvoices(),
       ]);
       if (apiCust && apiCust.length > 0) setCustomers(apiCust);
@@ -589,12 +689,20 @@ export default function App() {
 
   // Switch display state toggle
   const handleTogglePopulatedState = () => {
-    setIsPopulatedState(prev => !prev);
+    setIsPopulatedState(prev => {
+      const next = !prev;
+      localStorage.setItem('notibook_is_populated_state', JSON.stringify(next));
+      fetch('/api/display-state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ state: next ? 'populated' : 'clean' }),
+      }).catch(() => {});
+      return next;
+    });
   };
 
   // Add Customer
   const handleAddCustomer = (newCustomer: Customer) => {
-    setIsPopulatedState(true);
     setCustomers(prev => {
       const exists = prev.some(c => c.id === newCustomer.id || c.name.toLowerCase() === newCustomer.name.toLowerCase());
       const updated = exists
@@ -608,7 +716,6 @@ export default function App() {
 
   // Add Transaction
   const handleAddTransaction = async (newTx: Transaction) => {
-    setIsPopulatedState(true);
     setTransactions(prev => {
       const updated = [newTx, ...prev.filter(t => t.id !== newTx.id)];
       localStorage.setItem('notibook_transactions', JSON.stringify(updated));
@@ -810,7 +917,6 @@ export default function App() {
   // Add Product
   const handleAddProduct = (newProd: Product) => {
     setProducts(prev => [newProd, ...prev]);
-    setIsPopulatedState(true);
   };
 
   // Stock Adjustment
@@ -830,14 +936,13 @@ export default function App() {
 
   // Import Sample Products
   const handleImportSampleProducts = () => {
-    setProducts(sampleProducts);
+    setPopulatedProducts(sampleProducts);
     setIsPopulatedState(true);
   };
 
   // Finalize Invoice (Atomic connection: invoice + stock deduction + real payment transaction + customer khata)
   const handleFinalizeBill = (newInvoice: Invoice) => {
     setInvoices(prev => [newInvoice, ...prev]);
-    setIsPopulatedState(true);
 
     // Atomically decrease stock for each invoiced product & record audit movements
     const newMovements: StockMovement[] = [];
@@ -969,7 +1074,7 @@ export default function App() {
 
   // Handle PDF Catalogue Import Success (Requirement 1 & 10)
   const handlePdfImportSuccess = (items: CatalogueImportProduct[]) => {
-    setIsPopulatedState(true);
+    // Preserve current display state (clean stays clean, populated stays populated)
     setProducts(prev => {
       const updated = [...prev];
       const newMovements: StockMovement[] = [];
@@ -1309,7 +1414,9 @@ export default function App() {
       setCustomers(sampleCustomers);
       setCustomerTransactions(sampleCustomerTransactions);
       setTransactions(sampleTransactions);
-      setProducts(sampleProducts);
+      setPopulatedProducts(sampleProducts);
+      setCleanProducts([]);
+      setCleanStockMovements([]);
       setInvoices(sampleInvoices);
       setIsPopulatedState(true);
     }
@@ -1357,14 +1464,16 @@ export default function App() {
     );
   }
 
-  // 2. Unauthenticated: Render the clean split-screen LoginPage with Google OAuth
+  // 2. Unauthenticated: Render LoginPage with Google OAuth and 1-Click Demo Login
   if (!session) {
     return (
       <LoginPage 
+        initialErrorMessage={authErrorMessage}
         onLoginSuccess={(newSession, newUser) => {
           if (newSession) {
             setSession(newSession);
             setUser(newUser || newSession.user || null);
+            setAuthErrorMessage(null);
             setAuthLoading(false);
           }
         }} 
@@ -1391,7 +1500,7 @@ export default function App() {
             setActiveTab(tab);
             setMobileNavOpen(false);
           }}
-          onOpenVoice={() => void voiceSession.start()}
+          onOpenVoice={() => void voiceSession.toggle()}
           onOpenSettings={() => setIsSettingsOpen(true)}
           settings={settings}
           collapsed={collapsedSidebar}
@@ -1409,7 +1518,7 @@ export default function App() {
       >
         {/* Top Header */}
         <Header
-          onOpenVoice={() => void voiceSession.start()}
+          onOpenVoice={() => void voiceSession.toggle()}
           onOpenSearch={() => setIsSearchOpen(true)}
           onToggleMobileNav={() => setMobileNavOpen(prev => !prev)}
           isPopulatedState={isPopulatedState}
@@ -1431,7 +1540,7 @@ export default function App() {
                 setActiveTab(tab);
                 if (subtab) setActiveBookSubtab(subtab);
               }}
-              onOpenVoice={() => void voiceSession.start()}
+              onOpenVoice={() => void voiceSession.toggle()}
               onOpenAddCustomer={() => setIsAddCustomerOpen(true)}
               onOpenAddTransaction={(type, cat) => {
                 setAddTxConfig({ defaultType: type, defaultCategory: cat });
@@ -1565,6 +1674,7 @@ export default function App() {
         onClose={() => setIsPdfImportOpen(false)}
         existingProducts={products}
         onImportSuccess={handlePdfImportSuccess}
+        isPopulatedState={isPopulatedState}
       />
 
       <StockHistoryModal

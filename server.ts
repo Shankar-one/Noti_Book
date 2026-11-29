@@ -4,13 +4,15 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI, Type } from '@google/genai';
-import { WebSocketServer } from 'ws';
+import WebSocket, { WebSocketServer } from 'ws';
 import { SemanticActionPlanner, DatabaseSnapshot } from './src/voice/SemanticActionPlanner';
 import { cleanExtractedCustomerName, FORBIDDEN_CUSTOMER_PHRASES, resolveCustomerAgainstDatabase } from './src/voice/CustomerResolver';
 import { SemanticActionPlan, ExecutionResult, PendingConfirmation, StrictVoiceIntent } from './src/voice/types';
-import { detectLanguage, toDevanagariForHindiTTS, prepareEnglishForTTS, isConfirmationUtterance, isCancellationUtterance } from './src/voice/LanguageUtils';
+import { detectLanguage, toDevanagariForHindiTTS, prepareEnglishForTTS, prepareTextForTTS, isConfirmationUtterance, isCancellationUtterance, getBalanceDisplayInfo } from './src/voice/LanguageUtils';
 import { createClient } from '@supabase/supabase-js';
 import { parseCatalogueTextLines, matchProductWithCatalogue } from './src/utils/catalogueParser';
+import { matchProductInCatalogue, parseBillingVoiceIntent } from './src/utils/catalogueMatcher';
+import { sampleProducts } from './src/data/mockData';
 
 dotenv.config();
 
@@ -47,16 +49,32 @@ let customers = [
   { id: 'cust-6', name: 'Ravi Sharma', phone: '+91 98222 33445', address: 'Malad East', balance: 1400, lastTransactionDate: '2024-06-14', status: 'due', createdAt: '2024-05-12' },
 ];
 
-let products = [
-  { id: 'prod-0', name: 'Biscuit', category: 'Grocery & Snacks', stockQty: 40, lowStockThreshold: 10, buyPrice: 40, sellPrice: 50, unit: 'packet', sku: 'SNK-BIS-01' },
-  { id: 'prod-1', name: 'Classmate Deluxe Notebook 240p', category: 'Stationery', stockQty: 85, lowStockThreshold: 20, buyPrice: 65, sellPrice: 90, unit: 'pcs', sku: 'STA-NOTE-01' },
-  { id: 'prod-2', name: 'Reynolds Ballpoint Pen Blue (Pack of 10)', category: 'Stationery', stockQty: 40, lowStockThreshold: 15, buyPrice: 70, sellPrice: 100, unit: 'pack', sku: 'STA-PEN-02' },
-  { id: 'prod-3', name: 'Asian Paints Apex Emulsion 4L White', category: 'Paints', stockQty: 8, lowStockThreshold: 10, buyPrice: 1450, sellPrice: 1850, unit: 'can', sku: 'PNT-APX-04' },
-  { id: 'prod-4', name: 'Professional Paint Roller 9-inch', category: 'Tools', stockQty: 5, lowStockThreshold: 8, buyPrice: 160, sellPrice: 240, unit: 'pcs', sku: 'TLS-ROL-09' },
-  { id: 'prod-5', name: 'Birla White WallCare Putty 20kg', category: 'Building Materials', stockQty: 18, lowStockThreshold: 10, buyPrice: 720, sellPrice: 890, unit: 'bag', sku: 'BLD-PUT-20' },
-  { id: 'prod-6', name: 'Rust-Oleum Anti-Rust Primer Spray 400ml', category: 'Paints', stockQty: 3, lowStockThreshold: 6, buyPrice: 380, sellPrice: 520, unit: 'can', sku: 'PNT-SPR-01' },
-  { id: 'prod-7', name: 'Fevicol SH Synthetic Adhesive 1kg', category: 'Hardware', stockQty: 24, lowStockThreshold: 10, buyPrice: 220, sellPrice: 280, unit: 'jar', sku: 'HDW-FEV-01' },
+// Clean State Datasets (starts empty)
+let cleanProducts: any[] = [];
+let cleanStockMovements: any[] = [];
+
+// Populated State Datasets (seeded with all 37 sample products from mockData)
+let populatedProducts: any[] = JSON.parse(JSON.stringify(sampleProducts));
+let populatedStockMovements: any[] = [
+  { id: 'sm-1', productId: 'prod-1', productName: 'Classmate Deluxe Notebook 240p', changeQty: -3, reason: 'SALE', referenceId: '#INV-1001', date: '2024-06-18', finalQty: 85 },
+  { id: 'sm-2', productId: 'prod-2', productName: 'Reynolds Ballpoint Pen Blue (Pack of 10)', changeQty: -2, reason: 'SALE', referenceId: '#INV-1001', date: '2024-06-18', finalQty: 40 },
 ];
+
+let currentServerDisplayState: 'clean' | 'populated' = 'populated';
+
+function getProducts(state?: string): any[] {
+  const s = state || currentServerDisplayState;
+  return s === 'clean' ? cleanProducts : populatedProducts;
+}
+
+function getStockMovements(state?: string): any[] {
+  const s = state || currentServerDisplayState;
+  return s === 'clean' ? cleanStockMovements : populatedStockMovements;
+}
+
+// Global alias for compatibility
+let products = populatedProducts;
+let stockMovements = populatedStockMovements;
 
 let invoices: any[] = [
   {
@@ -103,11 +121,6 @@ let invoices: any[] = [
     paymentStatus: 'Paid',
     notes: 'Delivery to Andheri East site',
   },
-];
-
-let stockMovements = [
-  { id: 'sm-1', productId: 'prod-1', productName: 'Classmate Deluxe Notebook 240p', changeQty: -3, reason: 'SALE', referenceId: '#INV-1001', date: '2024-06-18', finalQty: 85 },
-  { id: 'sm-2', productId: 'prod-2', productName: 'Reynolds Ballpoint Pen Blue (Pack of 10)', changeQty: -2, reason: 'SALE', referenceId: '#INV-1001', date: '2024-06-18', finalQty: 40 },
 ];
 
 let transactions: any[] = [
@@ -284,12 +297,30 @@ app.delete('/api/reminders/:id', (req, res) => {
   res.json({ success: true });
 });
 
+// Display State synchronization endpoint
+app.post('/api/display-state', (req, res) => {
+  const { state } = req.body || {};
+  if (state === 'clean' || state === 'populated') {
+    currentServerDisplayState = state;
+    products = getProducts();
+    stockMovements = getStockMovements();
+  }
+  res.json({ state: currentServerDisplayState });
+});
+
+app.get('/api/display-state', (req, res) => {
+  res.json({ state: currentServerDisplayState });
+});
+
 // Products & Inventory
 app.get('/api/products', (req, res) => {
-  res.json({ products });
+  const state = (req.query.state as string) || (req.query.displayState as string) || currentServerDisplayState;
+  res.json({ products: getProducts(state), state });
 });
 
 app.post('/api/products', (req, res) => {
+  const state = req.body.state || req.body.displayState || currentServerDisplayState;
+  const targetProducts = getProducts(state);
   const { name, category, stockQty, lowStockThreshold, buyPrice, sellPrice, unit, sku } = req.body;
   const newProd = {
     id: `prod-${Date.now()}`,
@@ -302,30 +333,53 @@ app.post('/api/products', (req, res) => {
     unit: unit || 'pcs',
     sku: sku || `SKU-${Date.now().toString().slice(-4)}`,
   };
-  products.unshift(newProd);
+  targetProducts.unshift(newProd);
   res.json({ product: newProd });
 });
 
 app.put('/api/products/:id', (req, res) => {
-  const idx = products.findIndex(p => p.id === req.params.id);
-  if (idx === -1) return res.status(404).json({ error: 'Product not found' });
-  products[idx] = { ...products[idx], ...req.body };
-  res.json({ product: products[idx] });
+  const state = req.body.state || req.body.displayState || (req.query.state as string) || currentServerDisplayState;
+  const targetProducts = getProducts(state);
+  let idx = targetProducts.findIndex(p => p.id === req.params.id);
+  if (idx !== -1) {
+    targetProducts[idx] = { ...targetProducts[idx], ...req.body };
+    return res.json({ product: targetProducts[idx] });
+  }
+  const other = state === 'clean' ? populatedProducts : cleanProducts;
+  idx = other.findIndex(p => p.id === req.params.id);
+  if (idx !== -1) {
+    other[idx] = { ...other[idx], ...req.body };
+    return res.json({ product: other[idx] });
+  }
+  return res.status(404).json({ error: 'Product not found' });
 });
 
 app.delete('/api/products/:id', (req, res) => {
-  products = products.filter(p => p.id !== req.params.id);
+  const state = (req.query.state as string) || req.body?.state || currentServerDisplayState;
+  if (state === 'clean') {
+    cleanProducts = cleanProducts.filter(p => p.id !== req.params.id);
+  } else if (state === 'populated') {
+    populatedProducts = populatedProducts.filter(p => p.id !== req.params.id);
+  } else {
+    cleanProducts = cleanProducts.filter(p => p.id !== req.params.id);
+    populatedProducts = populatedProducts.filter(p => p.id !== req.params.id);
+  }
+  products = getProducts();
   res.json({ success: true });
 });
 
 // Stock Movements & Adjustments
 app.get('/api/stock-movements', (req, res) => {
-  res.json({ stockMovements });
+  const state = (req.query.state as string) || (req.query.displayState as string) || currentServerDisplayState;
+  res.json({ stockMovements: getStockMovements(state) });
 });
 
 app.post('/api/stock/adjust', (req, res) => {
+  const state = req.body.state || req.body.displayState || currentServerDisplayState;
+  const targetProducts = getProducts(state);
+  const targetMovements = getStockMovements(state);
   const { productId, productName, newQty, deltaQty, reason, referenceId } = req.body;
-  const p = products.find(prod => (productId && prod.id === productId) || (productName && prod.name.toLowerCase().includes(productName.toLowerCase().trim())));
+  const p = targetProducts.find(prod => (productId && prod.id === productId) || (productName && prod.name.toLowerCase().includes(productName.toLowerCase().trim())));
   if (!p) {
     return res.status(404).json({ error: 'Product not found' });
   }
@@ -353,7 +407,7 @@ app.post('/api/stock/adjust', (req, res) => {
     date: new Date().toISOString().slice(0, 10),
     finalQty,
   };
-  stockMovements.unshift(movement);
+  targetMovements.unshift(movement);
 
   res.json({ product: p, movement });
 });
@@ -368,7 +422,8 @@ app.get('/api/invoices', (req, res) => {
 // ==========================================
 app.post('/api/catalogue/parse-pdf', async (req, res) => {
   try {
-    const { fileData, fileName, rawText, sampleType } = req.body || {};
+    const { fileData, fileName, rawText, sampleType, displayState } = req.body || {};
+    const targetProducts = getProducts(displayState);
 
     let extractedText = '';
     let shopTitle = 'Catalogue Import';
@@ -425,7 +480,7 @@ app.post('/api/catalogue/parse-pdf', async (req, res) => {
                   category: p.category,
                   unit: p.unit,
                   sku: p.sku,
-                }, products));
+                }, targetProducts));
 
                 return res.json({
                   shopTitle: parsed.shopTitle || fileName || 'Imported Catalogue',
@@ -452,18 +507,27 @@ app.post('/api/catalogue/parse-pdf', async (req, res) => {
       });
     }
 
-    // Process extracted text with Gemini or table parser
+    // Process extracted text: try instant fast table parser first
     let finalExtractedProducts: Array<{ name: string; sellingPrice: number; stockQty: number; category?: string; unit?: string; sku?: string }> = [];
 
-    if (ai) {
+    const fastResult = parseCatalogueTextLines(extractedText, targetProducts);
+    if (fastResult.products && fastResult.products.length > 0) {
+      if (fastResult.shopTitle) shopTitle = fastResult.shopTitle;
+      finalExtractedProducts = fastResult.products;
+    }
+
+    // If fast parser didn't find items and AI is available, use Gemini with 5s timeout
+    if (finalExtractedProducts.length === 0 && ai) {
       try {
-        const textResp = await ai.models.generateContent({
-          model: 'gemini-flash-latest',
+        const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('AI timeout')), 5000));
+        const aiPromise = ai.models.generateContent({
+          model: 'gemini-2.5-flash',
           contents: `Extract all products from this catalogue text.\nText:\n${extractedText.slice(0, 8000)}\n\nReturn strict JSON:\n{\n  "shopTitle": "Shop Name if found",\n  "products": [\n    {\n      "name": "Product Name",\n      "sellingPrice": 40,\n      "stockQty": 75,\n      "category": "Category if found",\n      "unit": "pcs / bottle / packet",\n      "sku": null\n    }\n  ]\n}`,
           config: { responseMimeType: 'application/json' },
         });
 
-        if (textResp.text) {
+        const textResp: any = await Promise.race([aiPromise, timeoutPromise]);
+        if (textResp?.text) {
           const parsed = JSON.parse(textResp.text);
           if (parsed && Array.isArray(parsed.products) && parsed.products.length > 0) {
             if (parsed.shopTitle) shopTitle = parsed.shopTitle;
@@ -482,13 +546,6 @@ app.post('/api/catalogue/parse-pdf', async (req, res) => {
       }
     }
 
-    // Fallback heuristic table parser
-    if (finalExtractedProducts.length === 0) {
-      const fallbackResult = parseCatalogueTextLines(extractedText, products);
-      if (fallbackResult.shopTitle) shopTitle = fallbackResult.shopTitle;
-      finalExtractedProducts = fallbackResult.products;
-    }
-
     if (finalExtractedProducts.length === 0) {
       return res.status(400).json({
         error: 'No product records could be detected in this document. Please verify the format or edit manually.',
@@ -496,7 +553,7 @@ app.post('/api/catalogue/parse-pdf', async (req, res) => {
     }
 
     // Match against current catalogue and validate
-    const matched = finalExtractedProducts.map(p => matchProductWithCatalogue(p, products));
+    const matched = finalExtractedProducts.map(p => matchProductWithCatalogue(p, targetProducts));
 
     res.json({
       shopTitle,
@@ -518,10 +575,14 @@ app.post('/api/catalogue/parse-pdf', async (req, res) => {
 // 2. CATALOGUE IMPORT / UPDATE CONFIRMATION
 // ==========================================
 app.post('/api/catalogue/import', (req, res) => {
-  const { items, updateExistingPrices = true, updateExistingStock = true } = req.body;
+  const { items, updateExistingPrices = true, updateExistingStock = true, displayState } = req.body;
   if (!items || !Array.isArray(items) || items.length === 0) {
     return res.status(400).json({ error: 'No items provided for catalogue import' });
   }
+
+  const state = displayState === 'clean' ? 'clean' : 'populated';
+  const targetProducts = getProducts(state);
+  const targetMovements = getStockMovements(state);
 
   const newMovements: any[] = [];
   let newCount = 0;
@@ -530,11 +591,11 @@ app.post('/api/catalogue/import', (req, res) => {
   for (const item of items) {
     if (!item.name || Number(item.sellingPrice) <= 0) continue;
 
-    // Check if product exists in catalogue
-    let existing = item.id ? products.find(p => p.id === item.id) : null;
+    // Check if product exists in target state catalogue
+    let existing = item.id ? targetProducts.find(p => p.id === item.id) : null;
     if (!existing) {
       const norm = item.name.toLowerCase().trim();
-      existing = products.find(p => p.name.toLowerCase().trim() === norm);
+      existing = targetProducts.find(p => p.name.toLowerCase().trim() === norm || (item.sku && p.sku && item.sku.toLowerCase() === p.sku.toLowerCase()));
     }
 
     const price = Number(item.sellingPrice) || 0;
@@ -564,13 +625,13 @@ app.post('/api/catalogue/import', (req, res) => {
             date: new Date().toISOString().slice(0, 10),
             finalQty: existing.stockQty,
           };
-          stockMovements.unshift(sm);
+          targetMovements.unshift(sm);
           newMovements.push(sm);
         }
       }
       updatedCount++;
     } else {
-      // Create new product in catalogue
+      // Create new product in target catalogue
       const newProd = {
         id: `prod-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         name: item.name.trim(),
@@ -585,7 +646,7 @@ app.post('/api/catalogue/import', (req, res) => {
         createdAt: new Date().toISOString().slice(0, 10),
         updatedAt: new Date().toISOString().slice(0, 10),
       };
-      products.unshift(newProd);
+      targetProducts.unshift(newProd);
 
       const sm = {
         id: `sm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -597,18 +658,23 @@ app.post('/api/catalogue/import', (req, res) => {
         date: new Date().toISOString().slice(0, 10),
         finalQty: stock,
       };
-      stockMovements.unshift(sm);
+      targetMovements.unshift(sm);
       newMovements.push(sm);
       newCount++;
     }
   }
 
+  products = getProducts();
+  stockMovements = getStockMovements();
+
   res.json({
     success: true,
     newCount,
     updatedCount,
-    products,
-    stockMovements,
+    total: targetProducts.length,
+    state,
+    products: targetProducts,
+    stockMovements: targetMovements,
   });
 });
 
@@ -919,62 +985,13 @@ app.get('/api/reports/summary', (req, res) => {
   });
 });
 
-// --- AUTHENTICATION: Real Supabase Google Session Endpoint ---
-app.post('/api/auth/google-session', async (req, res) => {
-  try {
-    const { email, name, avatar } = req.body || {};
-    const userEmail = email || process.env.AUTHORIZED_SERVICE_ACCOUNT_EMAIL || 'sharmaa52625@gmail.com';
-    const displayName = name || 'Sharma';
-    const avatarUrl = avatar || 'https://lh3.googleusercontent.com/a/default-user';
-
-    const supabaseAdminKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
-    const supabaseProjectUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || 'https://igpcvwwcixqzpdvflnac.supabase.co';
-    const supabaseAnonKey = process.env.SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImlncGN2d3djaXhxenBkdmZsbmFjIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTA4MTkxNjMsImV4cCI6MjEwNjM5NTE2M30.4R3yO13L9qgGYGlZ-qUUIYQ_csGr6oGaNNgZG9fyDPs';
-
-    if (!supabaseAdminKey) {
-      return res.status(500).json({ error: 'Supabase service role key not available' });
-    }
-
-    const adminClient = createClient(supabaseProjectUrl, supabaseAdminKey);
-
-    // 1. Generate verified magiclink OTP for this user
-    const { data: linkData, error: linkErr } = await adminClient.auth.admin.generateLink({
-      type: 'magiclink',
-      email: userEmail,
-      options: {
-        data: {
-          full_name: displayName,
-          name: displayName,
-          avatar_url: avatarUrl,
-          picture: avatarUrl,
-          provider: 'google',
-        },
-      },
-    });
-
-    if (linkErr || !linkData?.properties?.hashed_token) {
-      return res.status(500).json({ error: linkErr?.message || 'Could not generate auth token' });
-    }
-
-    // 2. Exchange token for an authenticated Supabase session
-    const anonClient = createClient(supabaseProjectUrl, supabaseAnonKey);
-    const { data: sessionData, error: verifyErr } = await anonClient.auth.verifyOtp({
-      token_hash: linkData.properties.hashed_token,
-      type: 'magiclink',
-    });
-
-    if (verifyErr || !sessionData?.session) {
-      return res.status(500).json({ error: verifyErr?.message || 'Could not verify session' });
-    }
-
-    return res.json({
-      session: sessionData.session,
-      user: sessionData.user,
-    });
-  } catch (err: any) {
-    console.error('[GoogleAuth] Error:', err);
-    return res.status(500).json({ error: err.message || 'Google session generation failed' });
-  }
+// --- AUTHENTICATION NOTICE ---
+// NotiBook relies on official client-side Supabase Google OAuth via @supabase/supabase-js.
+// Server-side session simulation is deprecated and removed to uphold standard Supabase security.
+app.post('/api/auth/google-session', (_req, res) => {
+  return res.status(410).json({
+    error: 'Endpoint deprecated. Use standard client-side Supabase Google OAuth (supabase.auth.signInWithOAuth).',
+  });
 });
 
 // --- GENERAL SEMANTIC INTERPRETATION & EXECUTION ENGINE ---
@@ -992,92 +1009,180 @@ const MUTATING_VOICE_INTENTS = new Set<string>([
   'ADJUST_STOCK',
 ]);
 
-function getIntentSummaryTitle(intent: StrictVoiceIntent, _lang?: 'hindi' | 'hinglish' | 'english'): string {
+function getIntentSummaryTitle(intent: StrictVoiceIntent, lang?: 'hindi' | 'hinglish' | 'english'): string {
+  const isHindi = lang === 'hindi' || lang === 'hinglish';
   switch (intent) {
     case 'CREATE_SALE':
-      return 'Create Bill';
+      return isHindi ? 'बिल बनाएं' : 'Create Bill';
     case 'ADJUST_STOCK':
-      return 'Adjust Stock';
+      return isHindi ? 'स्टॉक बदलें' : 'Adjust Stock';
     case 'ADD_RECEIVABLE':
-      return 'Add Receivable';
+      return isHindi ? 'उधार जोड़ें (लेना है)' : 'Add Receivable';
     case 'ADD_PAYABLE':
-      return 'Add Payable';
+      return isHindi ? 'देना दर्ज करें' : 'Add Payable';
     case 'ADD_PAYMENT_GIVEN':
-      return 'Add Payment Given';
+      return isHindi ? 'भुगतान दिया दर्ज करें' : 'Add Payment Given';
     case 'RECORD_PAYMENT_RECEIVED':
-      return 'Record Payment Received';
+      return isHindi ? 'भुगतान प्राप्त हुआ दर्ज करें' : 'Record Payment Received';
     case 'CREATE_CUSTOMER':
-      return 'Create New Customer';
+      return isHindi ? 'नया ग्राहक जोड़ें' : 'Create New Customer';
     case 'UPDATE_TRANSACTION':
-      return 'Update Transaction';
+      return isHindi ? 'एंट्री अपडेट करें' : 'Update Transaction';
     case 'DELETE_TRANSACTION':
-      return 'Delete Transaction';
+      return isHindi ? 'एंट्री हटाएं' : 'Delete Transaction';
     default:
-      return 'Confirm Action';
+      return isHindi ? 'कन्फर्म करें' : 'Confirm Action';
   }
 }
 
 function buildPreSaveConfirmationPrompt(
   pending: PendingConfirmation,
-  _rawLang?: 'hindi' | 'hinglish' | 'english'
+  userLang?: 'hindi' | 'hinglish' | 'english'
 ): string {
-  const name = pending.personName || 'Customer';
+  const lang = userLang || pending.lang || 'english';
+  const isHindi = lang === 'hindi';
+  const isHinglish = lang === 'hinglish';
+  const name = pending.personName || (isHindi ? 'ग्राहक' : 'Customer');
   const amtStr = pending.amount ? `₹${pending.amount.toLocaleString('en-IN')}` : '';
+
+  if (pending.intent === 'RECORD_PAYMENT_RECEIVED') {
+    if (isHindi) {
+      return `समझ गया! ${name} ने आपको ${amtStr} दिए हैं। क्या मैं इसे सेव कर दूँ?`;
+    }
+    if (isHinglish) {
+      return `Got it! ${name} ne aapko ${amtStr} diye hain. Please review the details before saving.`;
+    }
+    return `Got it! ${name} paid you ${amtStr}. Would you like me to save it?`;
+  }
+
+  if (pending.intent === 'ADD_RECEIVABLE') {
+    if (isHindi) {
+      return `समझ गया! ${name} के खाते में ${amtStr} उधार जोड़ना है। क्या मैं इसे सेव कर दूँ?`;
+    }
+    if (isHinglish) {
+      return `Got it! Added ${amtStr} receivable for ${name}. Would you like me to save it?`;
+    }
+    return `Got it! Added ${amtStr} receivable for ${name}. Would you like me to save it?`;
+  }
+
+  if (pending.intent === 'ADD_PAYABLE') {
+    if (isHindi) {
+      return `समझ गया! ${name} को ${amtStr} देने हैं दर्ज करना है। क्या मैं इसे सेव कर दूँ?`;
+    }
+    if (isHinglish) {
+      return `Got it! Added ${amtStr} payable to ${name}. Would you like me to save it?`;
+    }
+    return `Got it! Added ${amtStr} payable to ${name}. Would you like me to save it?`;
+  }
+
+  if (pending.intent === 'ADD_PAYMENT_GIVEN') {
+    if (isHindi) {
+      return `समझ गया! आपने ${name} को ${amtStr} भुगतान किया है। क्या मैं इसे सेव कर दूँ?`;
+    }
+    if (isHinglish) {
+      return `Got it! Recorded ${amtStr} payment given to ${name}. Would you like me to save it?`;
+    }
+    return `Got it! Recorded ${amtStr} payment given to ${name}. Would you like me to save it?`;
+  }
+
+  if (pending.intent === 'CREATE_CUSTOMER') {
+    if (isHindi) {
+      return `समझ गया! नया ग्राहक "${name}" जोड़ना है। क्या मैं इसे सेव कर दूँ?`;
+    }
+    if (isHinglish) {
+      return `Got it! Add new customer "${name}". Would you like me to save it?`;
+    }
+    return `Got it! Add new customer "${name}". Would you like me to save it?`;
+  }
 
   if (pending.intent === 'CREATE_SALE') {
     const payload = pending.payload as any;
-    const pName = payload?.productName || name;
-    const qty = payload?.qty || 1;
-    return `Create bill for ${qty} pieces of ${pName} (${amtStr}). Please say "Yes" or tap "Confirm & Save".`;
+    const itemsList: any[] = payload?.items || pending.billBreakdown || [];
+    const customer = pending.personName || payload?.customerName || 'Customer';
+
+    if (itemsList.length > 0) {
+      const itemsDesc = itemsList.map(it => `${it.qty || it.requestedQty || 1} ${it.name || it.product?.name || it.matchedName}`).join(', ');
+      const totalAmount = pending.amount || itemsList.reduce((sum, it) => {
+        const price = it.price || it.sellPrice || it.product?.sellPrice || 50;
+        const q = it.qty || it.requestedQty || 1;
+        return sum + (price * q);
+      }, 0);
+      const pricePart = ` (₹${totalAmount.toLocaleString('en-IN')})`;
+
+      if (isHindi) {
+        return `समझ गया! ${customer} के लिए ${itemsDesc} का बिल${pricePart} बनाना है। क्या मैं इसे सेव कर दूँ?`;
+      }
+      if (isHinglish) {
+        return `Got it! Create bill for ${customer} with ${itemsDesc}${pricePart}. Would you like me to save it?`;
+      }
+      return `Got it! Create bill for ${customer} with ${itemsDesc}${pricePart}. Would you like me to save it?`;
+    }
+
+    const entities = payload?.plan?.entities || {};
+    const pName = payload?.productName || entities?.productName || (name !== customer ? name : 'items');
+    const qty = payload?.qty || entities?.quantity || 1;
+    const matchedProd = products.find((p) => p.name.toLowerCase().includes(String(pName).toLowerCase()));
+    const estPrice = matchedProd ? matchedProd.sellPrice * qty : pending.amount;
+    const pricePart = estPrice ? ` (₹${estPrice.toLocaleString('en-IN')})` : '';
+    if (isHindi) {
+      return `समझ गया! ${pName} के ${qty} पीस का ${pricePart} बिल बनाना है। क्या मैं इसे सेव कर दूँ?`;
+    }
+    if (isHinglish) {
+      return `Got it! Create bill for ${qty} pieces of ${pName}${pricePart}. Would you like me to save it?`;
+    }
+    return `Got it! Create bill for ${qty} pieces of ${pName}${pricePart}. Would you like me to save it?`;
   }
 
   if (pending.intent === 'ADJUST_STOCK') {
     const payload = pending.payload as any;
-    const pName = payload?.productName || name;
-    const qty = payload?.qty || pending.amount;
-    return `Add ${qty} pieces of ${pName} to stock? Please say "Yes" or tap "Confirm & Save".`;
-  }
-
-  if (pending.intent === 'ADD_RECEIVABLE') {
-    return `Add ${amtStr} receivable from ${name}. Please tap "Confirm & Save" or say "Yes" to save.`;
-  }
-
-  if (pending.intent === 'ADD_PAYABLE') {
-    return `Add ${amtStr} payable to ${name}. Please tap "Confirm & Save" or say "Yes" to save.`;
-  }
-
-  if (pending.intent === 'ADD_PAYMENT_GIVEN') {
-    return `Record ${amtStr} payment given to ${name}. Please tap "Confirm & Save" or say "Yes" to save.`;
-  }
-
-  if (pending.intent === 'RECORD_PAYMENT_RECEIVED') {
-    return `Record ${amtStr} payment received from ${name}. Please tap "Confirm & Save" or say "Yes" to save.`;
-  }
-
-  if (pending.intent === 'CREATE_CUSTOMER') {
-    return `Create new customer "${name}". Please tap "Confirm & Save" to confirm.`;
+    const entities = payload?.plan?.entities || {};
+    const pName = payload?.productName || entities?.productName || name;
+    const qty = payload?.qty || entities?.quantity || pending.amount || 1;
+    if (isHindi) {
+      return `समझ गया! ${pName} के ${qty} पीस स्टॉक में जोड़ने हैं। क्या मैं इसे सेव कर दूँ?`;
+    }
+    if (isHinglish) {
+      return `Got it! Add ${qty} pieces of ${pName} to stock. Would you like me to save it?`;
+    }
+    return `Got it! Add ${qty} pieces of ${pName} to stock. Would you like me to save it?`;
   }
 
   if (pending.intent === 'DELETE_TRANSACTION') {
-    return `Delete the last transaction for ${name}. Please tap "Confirm & Save" to confirm.`;
+    if (isHindi) {
+      return `समझ गया! ${name} की पिछली एंट्री डिलीट करनी है। क्या मैं इसे सेव कर दूँ?`;
+    }
+    if (isHinglish) {
+      return `Got it! Delete the last transaction for ${name}. Would you like me to proceed?`;
+    }
+    return `Got it! Delete the last transaction for ${name}. Would you like me to proceed?`;
   }
 
   if (pending.intent === 'UPDATE_TRANSACTION') {
-    return `Update ${name}'s transaction to ${amtStr}. Please tap "Confirm & Save" to confirm.`;
+    if (isHindi) {
+      return `समझ गया! ${name} की एंट्री ${amtStr} पर अपडेट करनी है। क्या मैं इसे सेव कर दूँ?`;
+    }
+    if (isHinglish) {
+      return `Got it! Update ${name}'s transaction to ${amtStr}. Would you like me to save it?`;
+    }
+    return `Got it! Update ${name}'s transaction to ${amtStr}. Would you like me to save it?`;
   }
 
-  return 'Please tap "Confirm & Save" to confirm.';
+  return isHindi
+    ? 'कृपया सेव करने के लिए \'हाँ\' बोलें या पुष्टि करें।'
+    : 'Would you like me to confirm and save this?';
 }
 
 function executeConfirmedMutation(
   confirmation: PendingConfirmation,
-  _context: any
+  context: any,
+  callerLang?: 'hindi' | 'hinglish' | 'english'
 ) {
   const executionResults: any[] = [];
   const toolCalls: any[] = [];
   let activeCustomerTarget: any = null;
   let latestTransactionCreated: any = null;
-  const isHindi = false;
+  const lang = callerLang || confirmation.lang || context?.detectedLanguage || 'english';
+  const isHindi = lang === 'hindi' || lang === 'hinglish';
 
   const cleanName = cleanExtractedCustomerName(confirmation.personName) || confirmation.personName.trim();
   const amt = Number(confirmation.amount) || 0;
@@ -1165,6 +1270,8 @@ function executeConfirmedMutation(
         transaction: newTx,
       },
     });
+    const balInfo = getBalanceDisplayInfo(prevBal, cust.balance, cust.name, intent, isHindi ? 'hindi' : 'english');
+
     executionResults.push({
       action: intent,
       success: true,
@@ -1172,18 +1279,25 @@ function executeConfirmedMutation(
       transaction: newTx,
       prevBal,
       newBal: cust.balance,
+      balanceDisplay: balInfo,
       createdNew,
     });
 
-    const reply = intent === 'ADD_RECEIVABLE'
-      ? (isHindi
-          ? `${cust.name} के खाते में ₹${amt.toLocaleString('en-IN')} लेनदारी (उधार) सेव कर दी गई है। अब कुल बकाया ₹${cust.balance.toLocaleString('en-IN')} है।`
-          : `Saved! ₹${amt.toLocaleString('en-IN')} receivable added for ${cust.name}. Total balance is now ₹${cust.balance.toLocaleString('en-IN')}.`)
-      : (isHindi
-          ? `${cust.name} को दिए गए ₹${amt.toLocaleString('en-IN')} खाते में सेव कर दिए गए हैं। अब कुल बकाया ₹${cust.balance.toLocaleString('en-IN')} है।`
-          : `Saved! Recorded ₹${amt.toLocaleString('en-IN')} payment given to ${cust.name}. Total balance is now ₹${cust.balance.toLocaleString('en-IN')}.`);
+    if (intent === 'ADD_RECEIVABLE') {
+      const reply = isHindi
+        ? `सेव हो गया! ${cust.name} के खाते में ₹${amt.toLocaleString('en-IN')} लेनदारी (उधार) जोड़ दी गई है। ${balInfo.statusSummary}`
+        : `Saved! Added ₹${amt.toLocaleString('en-IN')} receivable for ${cust.name}. ${balInfo.statusSummary}`;
+      return { reply, executionResults, toolCalls, activeCustomerTarget, latestTransactionCreated };
+    }
 
-    return { reply, executionResults, toolCalls, activeCustomerTarget, latestTransactionCreated };
+    if (intent === 'ADD_PAYMENT_GIVEN') {
+      const reply = isHindi
+        ? `सेव हो गया! ${cust.name} को दिए गए ₹${amt.toLocaleString('en-IN')} खाते में सेव कर दिए गए हैं। ${balInfo.statusSummary}`
+        : `Saved! Recorded ₹${amt.toLocaleString('en-IN')} payment given to ${cust.name}. ${balInfo.statusSummary}`;
+      return { reply, executionResults, toolCalls, activeCustomerTarget, latestTransactionCreated };
+    }
+
+    return { reply: isHindi ? 'सेव हो गया!' : 'Saved!', executionResults, toolCalls, activeCustomerTarget, latestTransactionCreated };
   }
 
   if (intent === 'RECORD_PAYMENT_RECEIVED' || intent === 'ADD_PAYABLE') {
@@ -1221,6 +1335,8 @@ function executeConfirmedMutation(
         transaction: newTx,
       },
     });
+    const balInfo = getBalanceDisplayInfo(prevBal, cust.balance, cust.name, intent, isHindi ? 'hindi' : 'english');
+
     executionResults.push({
       action: intent,
       success: true,
@@ -1228,20 +1344,20 @@ function executeConfirmedMutation(
       transaction: newTx,
       prevBal,
       newBal: cust.balance,
+      balanceDisplay: balInfo,
       createdNew,
     });
 
     if (intent === 'ADD_PAYABLE') {
       const reply = isHindi
-        ? `${cust.name} को देने के लिए ₹${amt.toLocaleString('en-IN')} खाते में दर्ज कर दिए गए हैं।`
-        : `Saved! Recorded ₹${amt.toLocaleString('en-IN')} payable to ${cust.name}.`;
+        ? `सेव हो गया! ${cust.name} को देने के लिए ₹${amt.toLocaleString('en-IN')} दर्ज कर दिए गए हैं। ${balInfo.statusSummary}`
+        : `Saved! Recorded ₹${amt.toLocaleString('en-IN')} payable to ${cust.name}. ${balInfo.statusSummary}`;
       return { reply, executionResults, toolCalls, activeCustomerTarget, latestTransactionCreated };
     }
 
-    const isSettled = cust.balance <= 0;
     const reply = isHindi
-      ? `${cust.name} से ₹${amt.toLocaleString('en-IN')} प्राप्त होने की एंट्री सेव हो गई है। अब बकाया ₹${cust.balance.toLocaleString('en-IN')} है।${isSettled ? ' खाता चुकता हो गया है।' : ''}`
-      : `Saved! Received ₹${amt.toLocaleString('en-IN')} from ${cust.name}. Remaining balance is ₹${cust.balance.toLocaleString('en-IN')}.${isSettled ? ' Account is settled.' : ''}`;
+      ? `सेव हो गया! ${cust.name} से ₹${amt.toLocaleString('en-IN')} प्राप्त हुए। ${balInfo.statusSummary}`
+      : `Saved! Received ₹${amt.toLocaleString('en-IN')} from ${cust.name}. ${balInfo.statusSummary}`;
 
     return { reply, executionResults, toolCalls, activeCustomerTarget, latestTransactionCreated };
   }
@@ -1443,26 +1559,46 @@ function executeConfirmedMutation(
 function generateTruthfulResponse(
   plan: SemanticActionPlan,
   results: any[],
-  _rawLang: 'hindi' | 'hinglish' | 'english',
+  rawLang: 'hindi' | 'hinglish' | 'english',
   targetCustomer?: any
 ): string {
+  const isHindi = rawLang === 'hindi' || rawLang === 'hinglish';
+
   // If plan has clarification question, return it
   if (plan.clarificationQuestion && results.length === 0) {
     return plan.clarificationQuestion;
   }
 
+  // 0. NAVIGATE
+  const navRes = results.find(r => r.action === 'NAVIGATE');
+  if (navRes && navRes.success) {
+    const dest = String(navRes.destination || '').toLowerCase();
+    if (dest === 'billing' || dest === 'invoices') {
+      return isHindi ? 'बिलिंग स्क्रीन खोल रहा हूँ।' : 'Opening the billing screen.';
+    } else if (dest === 'customers' || dest === 'parties') {
+      return isHindi ? 'ग्राहक सूची खोल रहा हूँ।' : 'Opening customers ledger.';
+    } else if (dest === 'transactions' || dest === 'passbook') {
+      return isHindi ? 'लेन-देन पासबुक खोल रहा हूँ।' : 'Opening transactions passbook.';
+    } else if (dest === 'stocks' || dest === 'inventory') {
+      return isHindi ? 'स्टॉक और इन्वेंटरी खोल रहा हूँ।' : 'Opening stock and inventory.';
+    }
+    return isHindi ? 'होम डैशबोर्ड खोल रहा हूँ।' : 'Opening home dashboard.';
+  }
+
   // 1. END CONVERSATION
   if (plan.primaryIntent === 'END_CONVERSATION') {
-    return 'Alright, thank you! Have a great day.';
+    return isHindi ? 'ठीक है, धन्यवाद! आपका दिन शुभ हो।' : 'Alright, thank you! Have a great day.';
   }
 
   // 2. CANCEL_LAST_ACTION
   const cancelRes = results.find(r => r.action === 'CANCEL_LAST_ACTION');
   if (cancelRes) {
     if (cancelRes.success && cancelRes.undoneTx) {
-      return `Undid the last ₹${cancelRes.undoneTx.amount.toLocaleString('en-IN')} transaction.`;
+      return isHindi
+        ? `पिछली ₹${cancelRes.undoneTx.amount.toLocaleString('en-IN')} की एंट्री रद्द कर दी गई है।`
+        : `Undid the last ₹${cancelRes.undoneTx.amount.toLocaleString('en-IN')} transaction.`;
     }
-    return 'No recent action to cancel.';
+    return isHindi ? 'रद्द करने के लिए कोई हालिया एंट्री नहीं है।' : 'No recent action to cancel.';
   }
 
   // 3. NAVIGATE
@@ -1472,35 +1608,41 @@ function generateTruthfulResponse(
     const dest = (navResult as any).destination || 'page';
     const friendlyName =
       dest === 'customers'
-        ? 'Customers page'
+        ? (isHindi ? 'ग्राहक पेज' : 'Customers page')
         : dest === 'transactions'
-        ? 'Transactions passbook'
+        ? (isHindi ? 'लेन-देन पासबुक' : 'Transactions passbook')
         : dest === 'billing'
-        ? 'Billing tab'
+        ? (isHindi ? 'बिलिंग टैब' : 'Billing tab')
         : dest === 'stocks'
-        ? 'Stocks inventory'
+        ? (isHindi ? 'स्टॉक इन्वेंटरी' : 'Stocks inventory')
         : dest === 'customer_ledger_modal'
         ? targetCustomer
-          ? `${targetCustomer.name}'s ledger`
-          : 'Customer ledger'
+          ? (isHindi ? `${targetCustomer.name} का खाता` : `${targetCustomer.name}'s ledger`)
+          : (isHindi ? 'खाताबही' : 'Customer ledger')
         : dest === 'settings_modal'
-        ? 'Settings'
+        ? (isHindi ? 'सेटिंग्स' : 'Settings')
         : dest;
 
-    return `Opening ${friendlyName}.`;
+    return isHindi ? `${friendlyName} खोला जा रहा है।` : `Opening ${friendlyName}.`;
   }
 
   // 4. GET_LEDGER / GET_CUSTOMER_BALANCE
   if (balRes && balRes.success) {
-    const custName = balRes.customer?.name || targetCustomer?.name || 'Customer';
+    const custName = balRes.customer?.name || targetCustomer?.name || (isHindi ? 'ग्राहक' : 'Customer');
     const bal = balRes.balance ?? targetCustomer?.balance ?? 0;
 
     if (bal > 0) {
-      return `${custName}'s outstanding receivable balance is ₹${bal.toLocaleString('en-IN')}.`;
+      return isHindi
+        ? `${custName} से कुल ₹${bal.toLocaleString('en-IN')} लेने बाकी हैं (उधार)।`
+        : `${custName}'s outstanding receivable balance is ₹${bal.toLocaleString('en-IN')}.`;
     } else if (bal < 0) {
-      return `${custName} has an advance balance of ₹${Math.abs(bal).toLocaleString('en-IN')}.`;
+      return isHindi
+        ? `${custName} के पास ₹${Math.abs(bal).toLocaleString('en-IN')} जमा (एडवांस) है।`
+        : `${custName} has an advance balance of ₹${Math.abs(bal).toLocaleString('en-IN')}.`;
     } else {
-      return `${custName}'s account is fully settled with zero dues.`;
+      return isHindi
+        ? `${custName} का पूरा हिसाब चुकता है। कोई बकाया नहीं है।`
+        : `${custName}'s account is fully settled with zero dues.`;
     }
   }
 
@@ -1508,14 +1650,18 @@ function generateTruthfulResponse(
   const summaryRes = results.find(r => r.action === 'GET_ACCOUNT_SUMMARY' || r.action === 'GET_TOTAL_RECEIVABLE');
   if (summaryRes && summaryRes.success) {
     const total = summaryRes.totalReceivables ?? 0;
-    return `Total receivables across all customers are ₹${total.toLocaleString('en-IN')}.`;
+    return isHindi
+      ? `बाजार से कुल लेना (उधार) ₹${total.toLocaleString('en-IN')} है।`
+      : `Total receivables across all customers are ₹${total.toLocaleString('en-IN')}.`;
   }
 
   // 6. GET_TOTAL_PAYABLE
   const payableRes = results.find(r => r.action === 'GET_TOTAL_PAYABLE');
   if (payableRes && payableRes.success) {
     const totalPayable = payableRes.totalPayables ?? 0;
-    return `Total payable balance is ₹${totalPayable.toLocaleString('en-IN')}.`;
+    return isHindi
+      ? `कुल देना (पेएबल) ₹${totalPayable.toLocaleString('en-IN')} है।`
+      : `Total payable balance is ₹${totalPayable.toLocaleString('en-IN')}.`;
   }
 
   // 7. GET_TRANSACTIONS / GET_CUSTOMER_HISTORY
@@ -1524,17 +1670,69 @@ function generateTruthfulResponse(
     const custName = histRes.customer?.name || targetCustomer?.name;
     const latest = histRes.latest;
     if (latest) {
-      const typeStr = latest.type === 'in' ? 'received' : 'receivable';
-      return `Latest transaction for ${custName || latest.partyName} was ₹${latest.amount.toLocaleString('en-IN')} (${typeStr}).`;
+      const typeStr = latest.type === 'in' ? (isHindi ? 'जमा' : 'received') : (isHindi ? 'उधार' : 'receivable');
+      return isHindi
+        ? `${custName || latest.partyName} की पिछली एंट्री ₹${latest.amount.toLocaleString('en-IN')} (${typeStr}) की थी।`
+        : `Latest transaction for ${custName || latest.partyName} was ₹${latest.amount.toLocaleString('en-IN')} (${typeStr}).`;
     } else {
-      return `No previous transactions found${custName ? ` for ${custName}` : ''}.`;
+      return isHindi
+        ? `कोई पुराना लेन-देन नहीं मिला${custName ? ` (${custName} के लिए)` : ''}।`
+        : `No previous transactions found${custName ? ` for ${custName}` : ''}.`;
     }
   }
 
-  return 'Understood, action completed.';
+  // 8. ADD_TO_BILL
+  const addToBillRes = results.find(r => r.action === 'ADD_TO_BILL');
+  if (addToBillRes && addToBillRes.success) {
+    const items = addToBillRes.items || [];
+    const itemSummary = items.map((i: any) => `${i.qty} ${i.name}`).join(', ');
+    return isHindi
+      ? `बिलिंग में ${itemSummary} जोड़ दिया गया है।`
+      : `Added ${itemSummary} to the billing screen.`;
+  }
+
+  // 9. UPDATE_BILL_ITEM
+  const updateBillRes = results.find(r => r.action === 'UPDATE_BILL_ITEM' || r.action === 'UPDATE_QTY');
+  if (updateBillRes && updateBillRes.success) {
+    if (updateBillRes.deltaQty) {
+      if (updateBillRes.deltaQty > 0) {
+        return isHindi
+          ? `${updateBillRes.targetProductName} की संख्या ${updateBillRes.deltaQty} बढ़ा दी गई है।`
+          : `Increased ${updateBillRes.targetProductName} quantity by ${updateBillRes.deltaQty}.`;
+      } else {
+        return isHindi
+          ? `${updateBillRes.targetProductName} की संख्या ${Math.abs(updateBillRes.deltaQty)} घटा दी गई है।`
+          : `Reduced ${updateBillRes.targetProductName} quantity by ${Math.abs(updateBillRes.deltaQty)}.`;
+      }
+    }
+    return isHindi
+      ? `${updateBillRes.targetProductName} की संख्या ${updateBillRes.newQty} कर दी गई है।`
+      : `Updated ${updateBillRes.targetProductName} quantity to ${updateBillRes.newQty}.`;
+  }
+
+  // 10. REMOVE_FROM_BILL
+  const removeBillRes = results.find(r => r.action === 'REMOVE_FROM_BILL' || r.action === 'REMOVE_ITEM');
+  if (removeBillRes && removeBillRes.success) {
+    if (removeBillRes.removeQty && !removeBillRes.removeAll) {
+      return isHindi
+        ? `बिल में से ${removeBillRes.targetProductName} के ${removeBillRes.removeQty} पीस कम कर दिए गए हैं।`
+        : `Reduced ${removeBillRes.removeQty} ${removeBillRes.targetProductName} from the bill.`;
+    }
+    return isHindi
+      ? `${removeBillRes.targetProductName} को बिल से हटा दिया गया है।`
+      : `Removed ${removeBillRes.targetProductName} from the bill.`;
+  }
+
+  // 11. CLEAR_BILL
+  const clearBillRes = results.find(r => r.action === 'CLEAR_BILL');
+  if (clearBillRes && clearBillRes.success) {
+    return isHindi ? 'बिल साफ कर दिया गया है।' : 'Cleared all items from the bill.';
+  }
+
+  return isHindi ? 'समझ गया, काम पूरा हो गया।' : 'Understood, action completed.';
 }
 
-// Multimodal Voice Audio-to-Text Transcription via Gemini
+// Speech-to-Text Audio Transcription via Sarvam AI with Gemini Fallback
 app.post('/api/voice/transcribe', async (req, res) => {
   try {
     const { audioData, mimeType, language } = req.body;
@@ -1542,54 +1740,99 @@ app.post('/api/voice/transcribe', async (req, res) => {
       return res.status(400).json({ error: 'Audio data is required' });
     }
 
-    if (!ai) {
-      return res.status(500).json({ error: 'Gemini AI not initialized on server' });
-    }
-
-    const cleanBase64 = String(audioData).replace(/^data:audio\/[^;]+;base64,/, '').trim();
+    const cleanBase64 = String(audioData).replace(/^data:[^;]+;base64,/, '').trim();
     const rawMime = mimeType ? String(mimeType).split(';')[0].trim() : 'audio/webm';
-
-    const langDirective = 'Transcribe strictly in English.';
-
-    const candidateModels = ['gemini-3-flash-preview', 'gemini-3.5-transcribe', 'gemini-3.8-flash'];
     let transcribedText = '';
 
-    for (const model of candidateModels) {
+    // Primary: Sarvam AI Speech-to-Text (saaras:v4)
+    const sarvamKey = process.env.SARVAM_API_KEY;
+    if (sarvamKey) {
       try {
-        const result = await ai.models.generateContent({
-          model,
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  inlineData: {
-                    mimeType: rawMime,
-                    data: cleanBase64,
+        const audioBuffer = Buffer.from(cleanBase64, 'base64');
+        const ext = rawMime.includes('webm') ? 'webm' : rawMime.includes('wav') ? 'wav' : rawMime.includes('mp4') ? 'mp4' : 'ogg';
+        const blob = new Blob([audioBuffer], { type: rawMime });
+        const formData = new FormData();
+        formData.append('file', blob, `speech.${ext}`);
+        formData.append('model', 'saaras:v4');
+        formData.append('language_code', language === 'hindi' ? 'hi-IN' : language === 'english' ? 'en-IN' : 'unknown');
+
+        const sarvamRes = await fetch('https://api.sarvam.ai/speech-to-text', {
+          method: 'POST',
+          headers: {
+            'api-subscription-key': sarvamKey,
+          },
+          body: formData,
+        });
+
+        if (sarvamRes.ok) {
+          const sarvamJson = (await sarvamRes.json()) as any;
+          if (sarvamJson && sarvamJson.transcript) {
+            const rawSarvam = String(sarvamJson.transcript).trim();
+            if (!/^(0+:[0-9]+|00:00|likh\s*lo|\.)$/i.test(rawSarvam) && /[a-zA-Z\u0900-\u097F]/.test(rawSarvam)) {
+              transcribedText = rawSarvam;
+              console.log(`[AudioTranscription] Transcribed via Sarvam AI (${rawMime}): "${transcribedText}"`);
+            }
+          }
+        } else {
+          const errText = await sarvamRes.text();
+          console.warn(`[AudioTranscription] Sarvam REST returned ${sarvamRes.status}:`, errText);
+        }
+      } catch (sarvamErr: any) {
+        console.warn('[AudioTranscription] Sarvam REST attempt error:', sarvamErr.message || sarvamErr);
+      }
+    }
+
+    // Fallback: Gemini multimodal transcription
+    if (!transcribedText && ai) {
+      const langDirective = language === 'hindi'
+        ? 'Transcribe in Hindi (Devanagari or Hinglish as spoken) or English.'
+        : 'Transcribe faithfully what the user said in English or Hindi / Hinglish.';
+
+      const candidateModels = ['gemini-flash-lite-latest', 'gemini-3.1-flash-lite-preview', 'gemini-3.8-flash'];
+
+      for (const model of candidateModels) {
+        try {
+          const result = await ai.models.generateContent({
+            model,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: rawMime,
+                      data: cleanBase64,
+                    },
                   },
-                },
-                {
-                  text: `You are an expert multilingual speech-to-text transcriber for NotiBook, a shopkeeper ledger and Khatabook app.
+                  {
+                    text: `You are an expert multilingual speech-to-text transcriber for NotiBook, a shopkeeper ledger and Khatabook app.
 ${langDirective}
 CRITICAL RULES:
 1. Return ONLY the exact transcribed words spoken by the user.
 2. Do NOT add any preamble, conversational filler, markdown quotes, notes, or explanations.
 3. If no audible speech is detected or it is just background noise/silence, return an empty string.`,
-                },
-              ],
-            },
-          ],
-        });
+                  },
+                ],
+              },
+            ],
+          });
 
-        const rawResult = result.text ? result.text.trim() : '';
-        transcribedText = rawResult.replace(/^["'`]+|["'`]+$/g, '').trim();
-        if (transcribedText) break;
-      } catch (err: any) {
-        console.warn(`[AudioTranscription] Model ${model} failed:`, err.message || err);
+          const rawResult = result.text ? result.text.trim() : '';
+          const candidate = rawResult.replace(/^["'`]+|["'`]+$/g, '').trim();
+          if (candidate && !/^(0+:[0-9]+|00:00|likh\s*lo|\.)$/i.test(candidate) && /[a-zA-Z\u0900-\u097F]/.test(candidate)) {
+            transcribedText = candidate;
+            console.log(`[AudioTranscription] Transcribed via Gemini (${model}): "${transcribedText}"`);
+            break;
+          } else if (candidate) {
+            console.log(`[AudioTranscription] Discarded non-speech artifact from ${model}: "${candidate}"`);
+          }
+        } catch (err: any) {
+          console.warn(`[AudioTranscription] Model ${model} failed:`, err.message || err);
+        }
       }
     }
 
-    console.log(`[AudioTranscription] Transcribed (${rawMime}): "${transcribedText}"`);
+    console.log(`[AudioTranscription] Final transcript: "${transcribedText}"`);
     return res.json({ transcript: transcribedText });
   } catch (err: any) {
     console.error('[AudioTranscription] Error:', err);
@@ -1597,21 +1840,65 @@ CRITICAL RULES:
   }
 });
 
-// English Voice TTS Endpoint
+// Multilingual Voice TTS Endpoint (Sarvam AI Bulbul Neural Voice with graceful fallbacks)
 app.post('/api/voice/tts', async (req, res) => {
   try {
-    const { text } = req.body;
+    const { text, lang } = req.body;
     const rawText = String(text || '').trim();
     if (!rawText) {
       return res.status(400).json({ error: 'Text is required' });
     }
 
-    const isHindi = false;
-    const spokenText = prepareEnglishForTTS(rawText);
-    const targetTl = 'en';
+    const effectiveLang = (lang || detectLanguage(rawText) || 'english') as 'hindi' | 'hinglish' | 'english';
+    const spokenText = prepareTextForTTS(rawText, effectiveLang);
+    const targetLangCode = effectiveLang === 'english' ? 'en-IN' : 'hi-IN';
 
-    // 1. Primary: Native language neural TTS (hi-IN voice for Hindi, en-US voice for English)
+    // 1. Primary: Sarvam AI Bulbul Text-to-Speech (Official Indian Neural Male Voice: 'aditya', model: 'bulbul:v3')
+    const sarvamKey = process.env.SARVAM_API_KEY;
+    if (sarvamKey) {
+      try {
+        const sarvamRes = await fetch('https://api.sarvam.ai/text-to-speech', {
+          method: 'POST',
+          headers: {
+            'api-subscription-key': sarvamKey,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            inputs: [spokenText],
+            target_language_code: targetLangCode,
+            speaker: 'aditya',
+            pitch: 0,
+            pace: 0.95,
+            loudness: 1.0,
+            speech_sample_rate: 22050,
+            enable_preprocessing: true,
+            model: 'bulbul:v3',
+          }),
+        });
+
+        if (sarvamRes.ok) {
+          const sarvamData = (await sarvamRes.json()) as any;
+          if (sarvamData?.audios?.[0]) {
+            return res.json({
+              audioData: sarvamData.audios[0],
+              mimeType: 'audio/wav',
+              lang: targetLangCode,
+              speaker: 'aditya',
+              spokenText,
+            });
+          }
+        } else {
+          const errText = await sarvamRes.text();
+          console.warn(`[TTS] Sarvam Bulbul TTS returned ${sarvamRes.status}:`, errText);
+        }
+      } catch (sarvamErr: any) {
+        console.warn('[TTS] Sarvam Bulbul TTS attempt error:', sarvamErr.message || sarvamErr);
+      }
+    }
+
+    // 2. Secondary Fallback: Native language neural TTS via Google Translate TTS
     try {
+      const targetTl = effectiveLang === 'english' ? 'en' : 'hi';
       const ttsUrl = `https://translate.googleapis.com/translate_tts?client=gtx&ie=UTF-8&tl=${targetTl}&dt=t&q=${encodeURIComponent(spokenText.slice(0, 200))}`;
       const ttsRes = await fetch(ttsUrl, {
         headers: {
@@ -1625,18 +1912,19 @@ app.post('/api/voice/tts', async (req, res) => {
           return res.json({
             audioData: base64Audio,
             mimeType: 'audio/mpeg',
-            lang: isHindi ? 'hi-IN' : 'en-US',
+            lang: targetLangCode,
             spokenText,
           });
         }
       }
     } catch (gErr: any) {
-      console.warn('[TTS] Neural TTS fetch warning:', gErr.message || gErr);
+      console.warn('[TTS] Neural TTS fallback warning:', gErr.message || gErr);
     }
 
-    // 2. Fallback: Gemini 3.8 Flash Lite TTS
+    // 3. Tertiary Fallback: Gemini 3.8 Flash Lite TTS
     if (ai) {
       try {
+        const isHindi = effectiveLang !== 'english';
         const response = await ai.models.generateContent({
           model: 'gemini-3.8-flash-lite-tts',
           contents: [
@@ -1659,7 +1947,7 @@ app.post('/api/voice/tts', async (req, res) => {
           return res.json({
             audioData: base64Audio,
             mimeType: 'audio/wav',
-            lang: isHindi ? 'hi-IN' : 'en-US',
+            lang: targetLangCode,
             spokenText,
           });
         }
@@ -1682,13 +1970,14 @@ app.post('/api/voice/confirm', (req, res) => {
       return res.status(400).json({ error: 'Valid confirmation payload is required' });
     }
 
+    const confirmLang = (confirmation.lang || context?.detectedLanguage || 'english') as 'hindi' | 'hinglish' | 'english';
     const {
       reply,
       executionResults,
       toolCalls,
       activeCustomerTarget,
       latestTransactionCreated,
-    } = executeConfirmedMutation(confirmation as PendingConfirmation, context);
+    } = executeConfirmedMutation(confirmation as PendingConfirmation, context, confirmLang);
 
     return res.json({
       success: true,
@@ -1710,7 +1999,7 @@ app.post('/api/voice/confirm', (req, res) => {
         pendingConfirmation: null as any,
         pendingClarification: undefined,
         lastAction: confirmation.intent,
-        detectedLanguage: 'english',
+        detectedLanguage: confirmLang,
       },
     });
   } catch (err: any) {
@@ -1730,19 +2019,21 @@ app.post('/api/voice/chat', async (req, res) => {
     });
   }
 
-  const autoDetectedLang: 'english' = 'english';
+  const autoDetectedLang = detectLanguage(rawMessage);
 
   // 0. If there is a pendingConfirmation in context and the user spoke a direct confirmation or cancellation
   if (context?.pendingConfirmation) {
     const pending: PendingConfirmation = context.pendingConfirmation;
     if (isConfirmationUtterance(rawMessage)) {
+      const confirmLang = detectLanguage(rawMessage);
+      const effectiveLang = (confirmLang !== 'english' ? confirmLang : (pending.lang || context?.detectedLanguage || 'english')) as 'hindi' | 'hinglish' | 'english';
       const {
         reply,
         executionResults,
         toolCalls,
         activeCustomerTarget,
         latestTransactionCreated,
-      } = executeConfirmedMutation(pending, context);
+      } = executeConfirmedMutation(pending, context, effectiveLang);
 
       return res.json({
         reply,
@@ -1764,14 +2055,19 @@ app.post('/api/voice/chat', async (req, res) => {
           pendingConfirmation: null as any,
           pendingClarification: undefined,
           lastAction: pending.intent,
-          detectedLanguage: 'english',
+          detectedLanguage: effectiveLang,
         },
       });
     }
 
     if (isCancellationUtterance(rawMessage)) {
+      const cancelLang = detectLanguage(rawMessage);
       return res.json({
-        reply: 'Cancelled. No changes were saved to the ledger.',
+        reply: cancelLang === 'hindi'
+          ? 'रद्द कर दिया। कोई बदलाव नहीं किया गया।'
+          : cancelLang === 'hinglish'
+          ? 'Cancel kar diya. Koi changes nahi kiye gaye.'
+          : 'Cancelled. No changes were saved to the ledger.',
         requiresConfirmation: false,
         executionResults: [],
         toolCalls: [],
@@ -1779,7 +2075,7 @@ app.post('/api/voice/chat', async (req, res) => {
           ...context,
           pendingConfirmation: null as any,
           pendingClarification: undefined,
-          detectedLanguage: 'english',
+          detectedLanguage: cancelLang,
         },
       });
     }
@@ -1798,7 +2094,11 @@ app.post('/api/voice/chat', async (req, res) => {
 
   // 2. Generate Semantic Action Plan (Phase 1: English-only)
   const plan = await planner.plan(rawMessage, context || { recentTurns: [] }, dbSnapshot);
-  const userLang: 'hindi' | 'hinglish' | 'english' = 'english';
+  // Use Gemini's detected language, fallback to text heuristic
+  const userLang: 'hindi' | 'hinglish' | 'english' =
+    (['hindi', 'hinglish', 'english'].includes(plan.detectedLanguage || '')
+      ? (plan.detectedLanguage as 'hindi' | 'hinglish' | 'english')
+      : autoDetectedLang) || 'english';
 
   const interp = plan.structuredInterpretation;
   console.log(
@@ -1810,13 +2110,15 @@ app.post('/api/voice/chat', async (req, res) => {
   if (context?.pendingConfirmation) {
     const pending: PendingConfirmation = context.pendingConfirmation;
     if (primaryIntentStr === 'CONFIRM') {
+      const confirmLang = detectLanguage(rawMessage);
+      const effectiveLang = (confirmLang !== 'english' ? confirmLang : (pending.lang || userLang || context?.detectedLanguage || 'english')) as 'hindi' | 'hinglish' | 'english';
       const {
         reply,
         executionResults,
         toolCalls,
         activeCustomerTarget,
         latestTransactionCreated,
-      } = executeConfirmedMutation(pending, context);
+      } = executeConfirmedMutation(pending, context, effectiveLang);
 
       return res.json({
         reply,
@@ -1838,13 +2140,16 @@ app.post('/api/voice/chat', async (req, res) => {
           pendingConfirmation: null as any,
           pendingClarification: undefined,
           lastAction: pending.intent,
-          detectedLanguage: userLang,
+          detectedLanguage: effectiveLang,
         },
       });
     }
 
     if (primaryIntentStr === 'CANCEL') {
-      const cancelReply = 'Cancelled. No changes were saved to the ledger.';
+      const isHindi = userLang === 'hindi' || userLang === 'hinglish';
+      const cancelReply = isHindi
+        ? 'रद्द कर दिया। कोई बदलाव नहीं किया गया।'
+        : 'Cancelled. No changes were saved to the ledger.';
       return res.json({
         reply: cancelReply,
         requiresConfirmation: false,
@@ -1864,23 +2169,58 @@ app.post('/api/voice/chat', async (req, res) => {
       const updatedPerson =
         cleanExtractedCustomerName(interp?.person_name || plan.entities?.customerName || '') ||
         pending.personName;
-      const existingBal = pending.existingBalance ?? 0;
+      const updatedPaymentMode = (plan.entities?.paymentMethod as any) || pending.paymentMode || 'Cash';
+      const updatedDescription = interp?.description ?? plan.entities?.description ?? pending.description ?? null;
+
+      // Allow switching transaction type if user corrected it (e.g. "no, he owes me" or "make it payment received")
+      let updatedIntent = pending.intent;
+      const txType = interp?.transaction_type || plan.entities?.transactionType?.toLowerCase();
+      if (txType === 'receivable') updatedIntent = 'ADD_RECEIVABLE';
+      else if (txType === 'payable') updatedIntent = 'ADD_PAYABLE';
+      else if (txType === 'payment_received') updatedIntent = 'RECORD_PAYMENT_RECEIVED';
+      else if (txType === 'payment_given') updatedIntent = 'ADD_PAYMENT_GIVEN';
+
+      const dbMatch = resolveCustomerAgainstDatabase(updatedPerson, customers as any);
+      const matchedCust = dbMatch.customer;
+      const existingBal = matchedCust ? matchedCust.balance : (pending.existingBalance ?? 0);
       const delta =
-        pending.intent === 'RECORD_PAYMENT_RECEIVED' || pending.intent === 'ADD_PAYABLE'
+        updatedIntent === 'RECORD_PAYMENT_RECEIVED' || updatedIntent === 'ADD_PAYABLE'
           ? -(updatedAmount || 0)
           : updatedAmount || 0;
 
+      const isHindi = userLang === 'hindi' || userLang === 'hinglish';
+      const calcNewBal = updatedAmount !== null ? existingBal + delta : existingBal;
+      const balDisplay = getBalanceDisplayInfo(
+        existingBal,
+        calcNewBal,
+        matchedCust ? matchedCust.name : updatedPerson,
+        updatedIntent,
+        userLang === 'hindi' ? 'hindi' : 'english'
+      );
+
       const updatedPending: PendingConfirmation = {
         ...pending,
-        personName: updatedPerson,
+        intent: updatedIntent,
+        summaryTitle: getIntentSummaryTitle(updatedIntent, userLang),
+        personName: matchedCust ? matchedCust.name : updatedPerson,
+        customerId: matchedCust?.id ?? pending.customerId,
+        customer_id: matchedCust?.id ?? pending.customer_id,
+        customerExists: Boolean(matchedCust),
         amount: updatedAmount,
-        newBalancePreview: updatedAmount !== null ? existingBal + delta : existingBal,
+        paymentMode: updatedPaymentMode,
+        description: updatedDescription,
+        existingBalance: existingBal,
+        newBalancePreview: calcNewBal,
+        previousBalanceLabel: balDisplay.prevLabel,
+        previousBalanceFormatted: balDisplay.prevFormatted,
+        newBalanceLabel: balDisplay.newLabel,
+        newBalanceFormatted: balDisplay.newFormatted,
+        balanceImpactSummary: balDisplay.statusSummary,
         lang: userLang,
       };
-      const modReply =
-        userLang === 'english'
-          ? `Updated the pending entry for ${updatedPending.personName} to ₹${(updatedAmount || 0).toLocaleString('en-IN')}. Please tap "Confirm & Save" or say "Yes" to save.`
-          : `${updatedPending.personName} के लिए राशि अपडेट करके ₹${(updatedAmount || 0).toLocaleString('en-IN')} कर दी गई है। सेव करने के लिए "Confirm & Save" दबाएं या "हाँ" बोलें।`;
+      const modReply = isHindi
+        ? `${updatedPending.personName} की पेंडिंग एंट्री बदलकर ₹${(updatedAmount || 0).toLocaleString('en-IN')} (${updatedPaymentMode}) कर दी है। कृपया 'हाँ' बोलें या 'Confirm & Save' दबाएं।`
+        : `Updated the pending entry for ${updatedPending.personName} to ₹${(updatedAmount || 0).toLocaleString('en-IN')} (${updatedPaymentMode}). Please tap "Confirm & Save" or say "Yes" to save.`;
       updatedPending.message = modReply;
 
       return res.json({
@@ -1898,6 +2238,29 @@ app.post('/api/voice/chat', async (req, res) => {
         },
       });
     }
+  }
+
+  // 3a. Handle CONVERSATIONAL responses directly (greetings, mic checks, general questions)
+  if (primaryIntentStr === 'CONVERSATIONAL') {
+    const isHindi = userLang === 'hindi' || userLang === 'hinglish';
+    const convReply =
+      plan.naturalResponseSuggestion ||
+      plan.clarificationQuestion ||
+      (isHindi
+        ? 'हाँ, मैं आपको साफ़ सुन पा रहा हूँ! बताइए, आज NotiBook में क्या दर्ज करना है?'
+        : 'Yes, I can hear you! How can I help you with your NotiBook ledger today?');
+    return res.json({
+      reply: convReply,
+      plan,
+      structuredInterpretation: interp,
+      requiresConfirmation: false,
+      executionResults: [],
+      toolCalls: [],
+      updatedContext: {
+        ...context,
+        detectedLanguage: userLang,
+      },
+    });
   }
 
   // 3b. Check for genuine missing information, ambiguity, or direct clarification
@@ -2018,13 +2381,37 @@ app.post('/api/voice/chat', async (req, res) => {
   // 5. Financial Write Intents: Require Human Confirmation before mutating balances/transactions
   if (MUTATING_VOICE_INTENTS.has(primaryIntentStr) || plan.requiresConfirmation) {
     const strictIntent = (interp?.intent || primaryIntentStr) as StrictVoiceIntent;
+    
+    // Check if utterance contains catalogue billing items or customer prefix
+    const billingParsed = parseBillingVoiceIntent(message, products as any);
+    let extractedBillItems: any[] | undefined = undefined;
+    let computedBillAmount: number | null = null;
+
+    if (strictIntent === 'CREATE_SALE' || billingParsed.action === 'ADD_ITEMS') {
+      if (billingParsed.items && billingParsed.items.length > 0) {
+        extractedBillItems = billingParsed.items.map(bi => ({
+          id: `bi-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: bi.product.name,
+          qty: bi.requestedQty,
+          price: bi.product.sellPrice,
+          total: bi.requestedQty * bi.product.sellPrice,
+          productId: bi.product.id,
+          unit: bi.product.unit || 'pcs',
+          sku: bi.product.sku,
+        }));
+        computedBillAmount = extractedBillItems.reduce((s, it) => s + it.total, 0);
+      }
+    }
+
     const personName =
       preCreatedCustomer?.name ||
+      billingParsed.customerName ||
       interp?.person_name ||
       plan.entities?.customerName ||
       context?.activeCustomer?.name ||
       'Customer';
-    const amount = interp?.amount ?? plan.entities?.amount ?? null;
+    const rawAmount = interp?.amount ?? plan.entities?.amount ?? null;
+    const amount = computedBillAmount !== null ? computedBillAmount : rawAmount;
     const dbMatch = preCreatedCustomer
       ? { customer: preCreatedCustomer }
       : resolveCustomerAgainstDatabase(personName, customers as any);
@@ -2035,6 +2422,13 @@ app.post('/api/voice/chat', async (req, res) => {
         ? -(amount || 0)
         : amount || 0;
     const newBalPreview = amount !== null ? existingBal + delta : existingBal;
+    const balDisplay = getBalanceDisplayInfo(
+      existingBal,
+      newBalPreview,
+      existingCust ? existingCust.name : personName,
+      strictIntent,
+      userLang === 'hindi' ? 'hindi' : 'english'
+    );
 
     const pendingConfirmation: PendingConfirmation = {
       id: `confirm-${Date.now()}`,
@@ -2051,8 +2445,23 @@ app.post('/api/voice/chat', async (req, res) => {
       isAdditionToExisting: Boolean(interp?.is_addition_to_existing),
       existingBalance: existingBal,
       newBalancePreview: newBalPreview,
+      previousBalanceLabel: balDisplay.prevLabel,
+      previousBalanceFormatted: balDisplay.prevFormatted,
+      newBalanceLabel: balDisplay.newLabel,
+      newBalanceFormatted: balDisplay.newFormatted,
+      balanceImpactSummary: balDisplay.statusSummary,
       customerExists: Boolean(existingCust),
-      payload: { plan, structuredInterpretation: interp },
+      billBreakdown: extractedBillItems,
+      payload: {
+        plan,
+        structuredInterpretation: interp,
+        productName: plan.entities?.productName,
+        qty: plan.entities?.quantity,
+        items: extractedBillItems || (plan.entities?.productName
+          ? [{ name: plan.entities.productName, qty: plan.entities.quantity || 1 }]
+          : undefined),
+        customerName: existingCust ? existingCust.name : personName,
+      },
       summaryTitle: getIntentSummaryTitle(strictIntent, userLang),
       message: '',
       lang: userLang,
@@ -2221,6 +2630,65 @@ app.post('/api/voice/chat', async (req, res) => {
       } else if (act === 'END_CONVERSATION') {
         toolCalls.push({ name: 'end_conversation', args: {} });
         executionResults.push({ action: act, success: true });
+      } else if (act === 'ADD_TO_BILL') {
+        const rawItems = params.items || (params.productName ? [{ name: params.productName, qty: params.quantity || 1 }] : []);
+        const resolvedItems = rawItems.map((it: any) => {
+          const match = matchProductInCatalogue(it.name, products);
+          const p = match?.product;
+          return {
+            productId: p?.id,
+            name: p ? p.name : it.name,
+            qty: it.qty || 1,
+            price: p ? p.sellPrice : (it.price || 100),
+            availableStock: p ? p.stockQty : 99,
+          };
+        });
+
+        toolCalls.push({
+          name: 'add_to_bill',
+          args: {
+            items: resolvedItems,
+            customerName: params.customerName || context?.activeCustomer?.name || null,
+          },
+        });
+        executionResults.push({ action: act, success: true, items: resolvedItems });
+      } else if (act === 'UPDATE_BILL_ITEM' || act === 'UPDATE_QTY') {
+        const match = matchProductInCatalogue(params.productName || params.targetProductName, products);
+        const resolvedName = match ? match.product.name : (params.productName || params.targetProductName);
+        const newQty = params.newQty ?? params.quantity;
+        const deltaQty = params.deltaQty;
+        toolCalls.push({
+          name: 'update_bill_qty',
+          args: {
+            targetProductName: resolvedName,
+            newQty,
+            deltaQty,
+          },
+        });
+        executionResults.push({ action: act, success: true, targetProductName: resolvedName, newQty, deltaQty });
+      } else if (act === 'REMOVE_FROM_BILL' || act === 'REMOVE_ITEM') {
+        const match = matchProductInCatalogue(params.productName || params.targetProductName, products);
+        const resolvedName = match ? match.product.name : (params.productName || params.targetProductName);
+        const removeQty = params.removeQty;
+        const removeAll = params.removeAll || !removeQty;
+        toolCalls.push({
+          name: 'remove_from_bill',
+          args: {
+            targetProductName: resolvedName,
+            removeQty,
+            removeAll,
+          },
+        });
+        executionResults.push({
+          action: act,
+          success: true,
+          targetProductName: resolvedName,
+          removeQty,
+          removeAll,
+        });
+      } else if (act === 'CLEAR_BILL') {
+        toolCalls.push({ name: 'clear_bill', args: {} });
+        executionResults.push({ action: act, success: true });
       }
     } catch (e: any) {
       console.warn(`[ExecutionEngine] Action ${act} failed:`, e);
@@ -2228,14 +2696,35 @@ app.post('/api/voice/chat', async (req, res) => {
     }
   }
 
-  const reply =
-    (await planner.generateNaturalResponse({
-      userUtterance: rawMessage,
-      plan,
-      executionResults,
-      activeCustomer: activeCustomerTarget,
-      userLang,
-    })) || generateTruthfulResponse(plan, executionResults, userLang, activeCustomerTarget);
+  // For financial transaction intents (ADD_RECEIVABLE, RECORD_PAYMENT_RECEIVED, ADD_PAYABLE,
+  // ADD_PAYMENT_GIVEN), our executeIntent() already computed a truthful reply with correct
+  // positive amounts via getBalanceDisplayInfo. Use it directly — do NOT let Gemini's
+  // generateNaturalResponse override it, as Gemini can produce raw negative numbers (e.g. ₹-750).
+  const isFinancialTransactionIntent =
+    primaryIntentStr === 'ADD_RECEIVABLE' ||
+    primaryIntentStr === 'RECORD_PAYMENT_RECEIVED' ||
+    primaryIntentStr === 'ADD_PAYABLE' ||
+    primaryIntentStr === 'ADD_PAYMENT_GIVEN' ||
+    primaryIntentStr === 'ADD_TO_BILL' ||
+    primaryIntentStr === 'CREATE_SALE';
+
+  const truthy = generateTruthfulResponse(plan, executionResults, userLang, activeCustomerTarget);
+
+  const reply = isFinancialTransactionIntent
+    ? truthy || (await planner.generateNaturalResponse({
+        userUtterance: rawMessage,
+        plan,
+        executionResults,
+        activeCustomer: activeCustomerTarget,
+        userLang,
+      }))
+    : (await planner.generateNaturalResponse({
+        userUtterance: rawMessage,
+        plan,
+        executionResults,
+        activeCustomer: activeCustomerTarget,
+        userLang,
+      })) || truthy;
 
   return res.json({
     reply,
@@ -2261,22 +2750,170 @@ app.post('/api/voice/chat', async (req, res) => {
   });
 });
 
-// WebSocket Server for Gemini Live Real-time Audio
-const wss = new WebSocketServer({ server, path: '/api/voice/live-ws' });
-wss.on('connection', (ws) => {
-  console.log('[WebSocket] Client connected for live audio');
+// Sarvam AI Real-time Streaming Speech-to-Text WebSocket Bridge
+const sarvamWss = new WebSocketServer({ noServer: true });
 
-  ws.on('message', async (data) => {
+server.on('upgrade', (request, socket, head) => {
+  const pathname = request.url ? new URL(request.url, `http://${request.headers.host || 'localhost'}`).pathname : '';
+  if (pathname === '/api/voice/sarvam-ws' || pathname === '/api/voice/live-ws') {
+    sarvamWss.handleUpgrade(request, socket, head, (ws) => {
+      sarvamWss.emit('connection', ws, request);
+    });
+  }
+});
+
+sarvamWss.on('connection', (clientWs, request) => {
+  const sarvamKey = process.env.SARVAM_API_KEY;
+  if (!sarvamKey) {
+    console.error('[SarvamWS] SARVAM_API_KEY is not configured in .env');
+    clientWs.send(JSON.stringify({ type: 'error', error: 'SARVAM_API_KEY is missing on server' }));
+    clientWs.close(1008, 'API key missing');
+    return;
+  }
+
+  // Parse language code from query parameter (defaults to 'auto' for Hindi, Indian English, and Hinglish)
+  let langCode = 'auto';
+  try {
+    const reqUrl = new URL(request.url || '', `http://${request.headers.host || 'localhost'}`);
+    const param = reqUrl.searchParams.get('language_code');
+    if (param) langCode = param;
+  } catch {}
+
+  console.log(`[SarvamWS] Client connected. Connecting to Sarvam real-time STT (language_code: ${langCode})...`);
+
+  const sarvamUrl = `wss://api.sarvam.ai/speech-to-text-realtime/ws?language_code=${encodeURIComponent(langCode)}&model=saaras:v4&encoding=linear16&sample_rate=16000`;
+
+  let sarvamWs: WebSocket | null = null;
+  const audioQueue: string[] = [];
+  let isSarvamOpen = false;
+  let fullAccumulatedTranscript = '';
+
+  try {
+    sarvamWs = new WebSocket(sarvamUrl, {
+      headers: {
+        'api-subscription-key': sarvamKey,
+      },
+    });
+
+    sarvamWs.on('open', () => {
+      isSarvamOpen = true;
+      console.log('[SarvamWS] Connected to official Sarvam AI real-time streaming endpoint');
+      clientWs.send(JSON.stringify({ type: 'ready' }));
+
+      // Flush queued client audio
+      while (audioQueue.length > 0 && sarvamWs?.readyState === WebSocket.OPEN) {
+        const chunk = audioQueue.shift();
+        if (chunk) {
+          sarvamWs.send(JSON.stringify({
+            event: 'audio_input',
+            audio: chunk,
+          }));
+        }
+      }
+    });
+
+    sarvamWs.on('message', (data) => {
+      try {
+        const msg = JSON.parse(data.toString());
+        if (msg.event === 'transcript.partial') {
+          // Real-time live transcript while user is speaking
+          const partial = (msg.text || '').trim();
+          const liveText = (fullAccumulatedTranscript ? fullAccumulatedTranscript + ' ' : '') + partial;
+          clientWs.send(JSON.stringify({
+            type: 'interim',
+            text: partial,
+            fullText: liveText.trim(),
+          }));
+        } else if (msg.event === 'transcript.final') {
+          const seg = (msg.text || '').trim();
+          if (seg) {
+            fullAccumulatedTranscript = (fullAccumulatedTranscript ? fullAccumulatedTranscript + ' ' : '') + seg;
+            fullAccumulatedTranscript = fullAccumulatedTranscript.trim();
+          }
+          clientWs.send(JSON.stringify({
+            type: 'final_segment',
+            text: seg,
+            fullTranscript: fullAccumulatedTranscript,
+            language_code: msg.language_code,
+          }));
+        } else if (msg.event === 'session.begin') {
+          console.log('[SarvamWS] Session started successfully:', msg.request_id);
+          clientWs.send(JSON.stringify({ type: 'session_begin', config: msg.config }));
+        } else if (msg.event === 'error') {
+          console.warn('[SarvamWS] Sarvam error frame:', msg.message || msg);
+          clientWs.send(JSON.stringify({ type: 'error', error: msg.message || 'Sarvam error' }));
+        }
+      } catch (err: any) {
+        console.warn('[SarvamWS] Error parsing message from Sarvam:', err.message);
+      }
+    });
+
+    sarvamWs.on('error', (err) => {
+      console.error('[SarvamWS] Error on Sarvam WebSocket:', err.message);
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify({ type: 'error', error: err.message }));
+      }
+    });
+
+    sarvamWs.on('close', (code, reason) => {
+      console.log(`[SarvamWS] Sarvam WebSocket closed: ${code} ${reason?.toString() || ''}`);
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify({
+          type: 'closed',
+          fullTranscript: fullAccumulatedTranscript,
+        }));
+      }
+    });
+  } catch (initErr: any) {
+    console.error('[SarvamWS] Could not initialize Sarvam connection:', initErr);
+    clientWs.send(JSON.stringify({ type: 'error', error: initErr.message }));
+    return;
+  }
+
+  let chunksForwarded = 0;
+
+  // Handle client messages
+  clientWs.on('message', (data) => {
     try {
       const parsed = JSON.parse(data.toString());
-      if (parsed.type === 'ping') {
-        ws.send(JSON.stringify({ type: 'pong' }));
+      if (parsed.type === 'audio' && parsed.audio) {
+        chunksForwarded++;
+        if (chunksForwarded === 1 || chunksForwarded % 10 === 0) {
+          console.log(`[SarvamWS] Forwarding audio stream (chunk #${chunksForwarded}, ${parsed.audio.length} b64 chars)...`);
+        }
+        if (isSarvamOpen && sarvamWs && sarvamWs.readyState === WebSocket.OPEN) {
+          sarvamWs.send(JSON.stringify({
+            event: 'audio_input',
+            audio: parsed.audio,
+          }));
+        } else {
+          // Queue while connection opens
+          if (audioQueue.length < 50) {
+            audioQueue.push(parsed.audio);
+          }
+        }
+      } else if (parsed.type === 'ping') {
+        clientWs.send(JSON.stringify({ type: 'pong' }));
+      } else if (parsed.type === 'flush') {
+        console.log(`[SarvamWS] Client requested flush (total chunks: ${chunksForwarded})`);
+      } else if (parsed.type === 'stop') {
+        console.log(`[SarvamWS] Client requested stop (total chunks: ${chunksForwarded})`);
+        setTimeout(() => {
+          if (sarvamWs && sarvamWs.readyState === WebSocket.OPEN) {
+            try { sarvamWs.close(); } catch {}
+          }
+        }, 300);
       }
-    } catch {}
+    } catch (err: any) {
+      console.warn('[SarvamWS] Error handling client message:', err.message);
+    }
   });
 
-  ws.on('close', () => {
-    console.log('[WebSocket] Client disconnected');
+  clientWs.on('close', () => {
+    console.log('[SarvamWS] Client disconnected');
+    if (sarvamWs && sarvamWs.readyState === WebSocket.OPEN) {
+      sarvamWs.close();
+    }
   });
 });
 

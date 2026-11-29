@@ -237,8 +237,8 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                       <span className="text-base sm:text-lg font-bold text-rose-600 tabular-nums">
                         ₹{customer.balance.toLocaleString('en-IN')}
                       </span>
-                      <span className="block text-[11px] font-medium text-rose-500">
-                        You will receive
+                      <span className="block text-[11px] font-semibold text-rose-500">
+                        {customer.name} owes you
                       </span>
                     </div>
                   ) : customer.balance < 0 ? (
@@ -246,8 +246,8 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                       <span className="text-base sm:text-lg font-bold text-sky-600 tabular-nums">
                         ₹{Math.abs(customer.balance).toLocaleString('en-IN')}
                       </span>
-                      <span className="block text-[11px] font-medium text-sky-500">
-                        Advance deposit
+                      <span className="block text-[11px] font-semibold text-sky-500">
+                        You owe {customer.name}
                       </span>
                     </div>
                   ) : (

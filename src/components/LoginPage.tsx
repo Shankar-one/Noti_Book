@@ -11,58 +11,85 @@ import {
   X,
   FileText,
   ShieldCheck,
-  ExternalLink,
-  Copy,
-  Check
+  Lock,
+  User as UserIcon,
+  KeyRound
 } from 'lucide-react';
-import { signInWithGoogleOAuth } from '../lib/supabase';
-import { Session, User } from '@supabase/supabase-js';
+import type { Session, User } from '@supabase/supabase-js';
 
 interface LoginPageProps {
   onLoginSuccess?: (session?: Session | null, user?: User | null) => void;
+  initialErrorMessage?: string | null;
 }
 
-export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
+export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess, initialErrorMessage }) => {
+  const [username, setUsername] = useState('demo');
+  const [password, setPassword] = useState('demo123');
   const [isLoading, setIsLoading] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [providerSetupInfo, setProviderSetupInfo] = useState<{
-    projectRef?: string;
-    callbackUrl?: string;
-    dashboardUrl?: string;
-  } | null>(null);
-  const [copiedUri, setCopiedUri] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(initialErrorMessage || null);
   const [showPolicyModal, setShowPolicyModal] = useState<'terms' | 'privacy' | null>(null);
 
-  const handleGoogleSignIn = async () => {
-    if (isLoading) return;
+  React.useEffect(() => {
+    if (initialErrorMessage) {
+      setErrorMessage(initialErrorMessage);
+    }
+  }, [initialErrorMessage]);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
     setIsLoading(true);
     setErrorMessage(null);
 
-    try {
-      const result = await signInWithGoogleOAuth();
-      if (result.session) {
-        onLoginSuccess?.(result.session, result.user);
-        return;
-      }
+    const cleanUsername = username.trim().toLowerCase();
+    const cleanPassword = password.trim();
 
-      if (result.error) {
-        setErrorMessage(
-          result.error.message || 'Unable to complete sign-in with Google. Please try again.'
-        );
-        setIsLoading(false);
-      }
-      // Note: If OAuth redirect is initiated, window.location navigates to Google.
-    } catch {
-      setErrorMessage('A connection error occurred. Please check your network and try again.');
+    if (!cleanUsername || !cleanPassword) {
+      setErrorMessage('Please enter both username and password.');
       setIsLoading(false);
+      return;
     }
-  };
 
-  const handleCopyCallbackUri = (uri: string) => {
-    if (navigator?.clipboard) {
-      navigator.clipboard.writeText(uri);
-      setCopiedUri(true);
-      setTimeout(() => setCopiedUri(false), 2500);
+    if (cleanUsername === 'demo' && cleanPassword === 'demo123') {
+      const demoUser: User = {
+        id: 'demo-merchant-01',
+        app_metadata: { provider: 'demo' },
+        user_metadata: {
+          name: 'Sharma (Demo Store)',
+          full_name: 'Sharma Ji',
+          avatar_url: '',
+        },
+        aud: 'authenticated',
+        role: 'authenticated',
+        email: 'demo.merchant@notibook.app',
+        created_at: new Date().toISOString(),
+      };
+
+      const demoSession: Session = {
+        access_token: 'demo-token-' + Date.now(),
+        refresh_token: 'demo-refresh-token',
+        expires_in: 3600 * 24 * 365,
+        token_type: 'bearer',
+        user: demoUser,
+      };
+
+      try {
+        localStorage.setItem(
+          'notibook_demo_auth',
+          JSON.stringify({ session: demoSession, user: demoUser })
+        );
+      } catch (err) {
+        console.warn('Failed to persist demo auth in localStorage:', err);
+      }
+
+      setTimeout(() => {
+        onLoginSuccess?.(demoSession, demoUser);
+        setIsLoading(false);
+      }, 200);
+    } else {
+      setTimeout(() => {
+        setErrorMessage('Invalid username or password. Please use username "demo" and password "demo123".');
+        setIsLoading(false);
+      }, 200);
     }
   };
 
@@ -114,7 +141,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
               </p>
             </div>
 
-            {/* Product Preview Mockups (Faithfully mirroring reference image) */}
+            {/* Product Preview Mockups */}
             <div className="pt-2 space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5 sm:gap-4 items-stretch">
                 
@@ -237,8 +264,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
 
           </div>
 
-
-          {/* ================= RIGHT COLUMN: Clean White Login Card ================= */}
+          {/* ================= RIGHT COLUMN: Demo Login Card ================= */}
           <div className="lg:col-span-5 xl:col-span-5 flex justify-center lg:justify-end">
             <div className="w-full max-w-md bg-white rounded-3xl sm:rounded-[32px] p-7 sm:p-10 border border-[#EFE9DF] shadow-xl shadow-stone-200/50 flex flex-col justify-between animate-in fade-in zoom-in-95 duration-200">
               
@@ -258,87 +284,33 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                 {/* Headings */}
                 <div className="text-center space-y-1.5 pt-1">
                   <h2 className="text-2xl sm:text-3xl font-extrabold text-[#1E232A] tracking-tight">
-                    Welcome back
+                    Demo Sign In
                   </h2>
                   <p className="text-xs sm:text-sm text-[#655E57]">
-                    Sign in to your account to continue.
+                    Enter your prototype credentials to access the workspace.
                   </p>
                 </div>
 
-                {/* Provider Setup Helper (Shown if Supabase Google Provider is not enabled) */}
-                {providerSetupInfo && (
-                  <div className="p-4 rounded-2xl bg-[#FFF9F6] border border-[#F3D7CD] text-xs space-y-3 animate-in fade-in duration-200">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2 text-[#E85D43] font-bold">
-                        <AlertCircle size={16} className="shrink-0" />
-                        <span>Google Provider Setup Required</span>
-                      </div>
-                      <button 
-                        onClick={() => setProviderSetupInfo(null)}
-                        className="text-stone-400 hover:text-stone-700 p-0.5"
-                      >
-                        <X size={14} />
-                      </button>
+                {/* Prototype Credentials Quick Helper Badge */}
+                <div className="p-3.5 rounded-2xl bg-[#FFF9F6] border border-[#F3D7CD] text-xs space-y-1.5">
+                  <div className="flex items-center gap-2 text-[#E85D43] font-bold">
+                    <KeyRound size={15} className="shrink-0" />
+                    <span>Prototype Credentials</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 text-[11px] pt-1">
+                    <div className="bg-white/80 px-2.5 py-1.5 rounded-xl border border-[#EFE9DF]">
+                      <span className="text-[#8C827A] block text-[10px] uppercase font-bold">Username</span>
+                      <span className="font-mono font-semibold text-[#1E232A]">demo</span>
                     </div>
-
-                    <p className="text-[#655E57] text-[11px] leading-relaxed">
-                      Google OAuth is currently switched off in your Supabase project (which triggered <em>&quot;Unsupported provider: provider is not enabled&quot;</em>). Follow these 2 quick steps to enable it:
-                    </p>
-
-                    <div className="space-y-2 pt-1 text-[11px] text-[#524B45]">
-                      <div className="flex items-start gap-1.5">
-                        <span className="font-bold text-[#E85D43]">1.</span>
-                        <span>Open Authentication &gt; Providers in your Supabase Dashboard:</span>
-                      </div>
-
-                      {providerSetupInfo.dashboardUrl && (
-                        <div className="pl-4">
-                          <a
-                            href={providerSetupInfo.dashboardUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#E85D43] text-white font-semibold text-[11px] hover:bg-[#D94E34] transition-colors shadow-xs"
-                          >
-                            <span>Open Supabase Auth Providers</span>
-                            <ExternalLink size={12} />
-                          </a>
-                        </div>
-                      )}
-
-                      <div className="flex items-start gap-1.5 pt-1">
-                        <span className="font-bold text-[#E85D43]">2.</span>
-                        <span>Toggle <strong>Google</strong> to <strong>Enabled</strong> and add your Google credentials.</span>
-                      </div>
-
-                      {providerSetupInfo.callbackUrl && (
-                        <div className="mt-1.5 p-2 rounded-xl bg-white border border-[#EFE9DF]">
-                          <span className="block text-[10px] text-[#8C827A] font-semibold uppercase mb-1">
-                            Google Cloud Console Authorized Redirect URI:
-                          </span>
-                          <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-[#1E232A] break-all">
-                            <span>{providerSetupInfo.callbackUrl}</span>
-                            <button
-                              type="button"
-                              onClick={() => handleCopyCallbackUri(providerSetupInfo.callbackUrl!)}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#FAF7F2] hover:bg-[#EFE9DF] border border-[#EFE9DF] text-[10px] font-sans font-semibold text-[#524B45] shrink-0 cursor-pointer"
-                              title="Copy Redirect URI"
-                            >
-                              {copiedUri ? <Check size={11} className="text-emerald-600" /> : <Copy size={11} />}
-                              <span>{copiedUri ? 'Copied' : 'Copy'}</span>
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="pt-1 text-[10px] text-[#8C827A]">
-                      After enabling Google in Supabase, click <strong>Continue with Google</strong> below.
+                    <div className="bg-white/80 px-2.5 py-1.5 rounded-xl border border-[#EFE9DF]">
+                      <span className="text-[#8C827A] block text-[10px] uppercase font-bold">Password</span>
+                      <span className="font-mono font-semibold text-[#1E232A]">demo123</span>
                     </div>
                   </div>
-                )}
+                </div>
 
-                {/* Regular Error Banner */}
-                {!providerSetupInfo && errorMessage && (
+                {/* Error Banner */}
+                {errorMessage && (
                   <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200/80 text-rose-800 text-xs flex items-start gap-2.5 animate-in fade-in duration-150">
                     <AlertCircle size={16} className="text-rose-600 shrink-0 mt-0.5" />
                     <div className="flex-1">
@@ -347,61 +319,81 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                     </div>
                     <button 
                       onClick={() => setErrorMessage(null)} 
-                      className="text-rose-400 hover:text-rose-700 p-0.5 rounded"
+                      className="text-rose-400 hover:text-rose-700 p-0.5 rounded cursor-pointer"
                     >
                       <X size={14} />
                     </button>
                   </div>
                 )}
 
-                {/* Primary Authentication Action: Continue with Google */}
-                <div className="pt-2">
-                  <button
-                    type="button"
-                    onClick={handleGoogleSignIn}
-                    disabled={isLoading}
-                    className={`w-full group relative flex items-center justify-between py-3.5 px-4 sm:px-5 rounded-2xl font-semibold text-white bg-[#E85D43] hover:bg-[#D94E34] active:scale-[0.99] shadow-lg shadow-[#E85D43]/25 hover:shadow-xl hover:shadow-[#E85D43]/30 transition-all cursor-pointer ${
-                      isLoading ? 'opacity-85 cursor-not-allowed' : ''
-                    }`}
-                  >
-                    {/* Google Logo Container */}
-                    <div className="flex items-center justify-center w-8 h-8 rounded-xl bg-white shadow-xs shrink-0 group-hover:scale-105 transition-transform">
-                      {isLoading ? (
-                        <Loader2 size={16} className="animate-spin text-[#E85D43]" />
-                      ) : (
-                        <svg className="w-4 h-4" viewBox="0 0 24 24">
-                          <path
-                            fill="#4285F4"
-                            d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-                          />
-                          <path
-                            fill="#34A853"
-                            d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                          />
-                          <path
-                            fill="#FBBC05"
-                            d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"
-                          />
-                          <path
-                            fill="#EA4335"
-                            d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"
-                          />
-                        </svg>
-                      )}
+                {/* Demo Login Form */}
+                <form onSubmit={handleSubmit} className="space-y-4 pt-1">
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-semibold text-[#524B45]">
+                      Username
+                    </label>
+                    <div className="relative flex items-center">
+                      <div className="absolute left-3.5 text-[#8C827A] pointer-events-none">
+                        <UserIcon size={16} />
+                      </div>
+                      <input
+                        type="text"
+                        value={username}
+                        onChange={(e) => setUsername(e.target.value)}
+                        placeholder="e.g. demo"
+                        autoComplete="username"
+                        required
+                        className="w-full pl-10 pr-4 py-2.5 bg-[#FAF7F2] border border-[#EFE9DF] rounded-xl text-sm text-[#1E232A] placeholder-[#A0988F] focus:outline-none focus:border-[#E85D43] focus:ring-2 focus:ring-[#E85D43]/20 transition-all font-medium"
+                      />
                     </div>
+                  </div>
 
-                    {/* Button Text */}
-                    <span className="text-sm font-semibold tracking-wide">
-                      {isLoading ? 'Connecting with Google...' : 'Continue with Google'}
-                    </span>
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-semibold text-[#524B45]">
+                      Password
+                    </label>
+                    <div className="relative flex items-center">
+                      <div className="absolute left-3.5 text-[#8C827A] pointer-events-none">
+                        <Lock size={16} />
+                      </div>
+                      <input
+                        type="password"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="••••••••"
+                        autoComplete="current-password"
+                        required
+                        className="w-full pl-10 pr-4 py-2.5 bg-[#FAF7F2] border border-[#EFE9DF] rounded-xl text-sm text-[#1E232A] placeholder-[#A0988F] focus:outline-none focus:border-[#E85D43] focus:ring-2 focus:ring-[#E85D43]/20 transition-all font-medium"
+                      />
+                    </div>
+                  </div>
 
-                    {/* Trailing arrow icon matching reference image */}
-                    <ArrowRight size={17} className="text-white/80 group-hover:translate-x-0.5 transition-transform" />
-                  </button>
-                </div>
+                  {/* Primary Login Button */}
+                  <div className="pt-2">
+                    <button
+                      type="submit"
+                      disabled={isLoading}
+                      className={`w-full group relative flex items-center justify-center gap-2 py-3.5 px-5 rounded-2xl font-semibold text-white bg-[#E85D43] hover:bg-[#D94E34] active:scale-[0.99] shadow-lg shadow-[#E85D43]/25 hover:shadow-xl hover:shadow-[#E85D43]/30 transition-all cursor-pointer ${
+                        isLoading ? 'opacity-85 cursor-not-allowed' : ''
+                      }`}
+                    >
+                      {isLoading ? (
+                        <>
+                          <Loader2 size={18} className="animate-spin text-white" />
+                          <span className="text-sm font-semibold tracking-wide">Signing in...</span>
+                        </>
+                      ) : (
+                        <>
+                          <span className="text-sm font-semibold tracking-wide">Sign In to NotiBook</span>
+                          <ArrowRight size={17} className="text-white/80 group-hover:translate-x-0.5 transition-transform" />
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </form>
 
                 {/* Terms of Service & Privacy Policy Notice */}
-                <div className="text-center text-xs text-[#8C827A] pt-4 leading-relaxed">
+                <div className="text-center text-xs text-[#8C827A] pt-2 leading-relaxed">
                   <p>By signing in, you agree to our</p>
                   <p className="mt-0.5">
                     <button
@@ -424,7 +416,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
               </div>
 
               {/* Bottom Copyright Text */}
-              <div className="pt-8 mt-6 border-t border-[#EFE9DF]/80 text-center text-[11px] text-[#A0988F]">
+              <div className="pt-6 mt-6 border-t border-[#EFE9DF]/80 text-center text-[11px] text-[#A0988F]">
                 <span>&copy; 2026 NotiBook &nbsp;|&nbsp; </span>
                 <button 
                   type="button" 
@@ -482,9 +474,9 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                   <p>
                     By accessing or using NotiBook, you agree to be bound by these Terms of Service. NotiBook provides digital ledger, customer billing, and shop management solutions for retail merchants and businesses.
                   </p>
-                  <p className="font-semibold text-[#1E232A]">2. Account Security &amp; Google Authentication</p>
+                  <p className="font-semibold text-[#1E232A]">2. Account Access</p>
                   <p>
-                    Your account is authenticated using Supabase Google OAuth. You are responsible for maintaining the confidentiality of your Google credentials and for all activities that occur under your merchant workspace.
+                    This prototype is equipped with evaluator credentials for demonstration and review purposes.
                   </p>
                   <p className="font-semibold text-[#1E232A]">3. Data Ownership</p>
                   <p>
@@ -495,7 +487,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                 <>
                   <p className="font-semibold text-[#1E232A]">1. Information We Collect</p>
                   <p>
-                    When you sign in with Google through Supabase Auth, we receive basic profile information (such as your name, email address, and profile photo) to personalize your merchant workspace.
+                    NotiBook manages your merchant business workspace, records, and store settings.
                   </p>
                   <p className="font-semibold text-[#1E232A]">2. Business Ledger Data</p>
                   <p>
@@ -503,7 +495,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                   </p>
                   <p className="font-semibold text-[#1E232A]">3. Security Standards</p>
                   <p>
-                    Authentication sessions are encrypted and managed securely via standard OAuth 2.0 and Supabase Authentication protocols.
+                    All communication and data storage follow standard security and encryption protocols.
                   </p>
                 </>
               )}

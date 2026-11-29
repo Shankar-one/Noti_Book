@@ -18,6 +18,21 @@ export interface CustomerResolutionResult {
 
 // UI concepts, pronouns, and non-person words that must never be saved as customer names
 export const FORBIDDEN_CUSTOMER_PHRASES = new Set([
+  'please',
+  'record',
+  'that',
+  'add',
+  'give',
+  'gave',
+  'given',
+  'receive',
+  'received',
+  'got',
+  'collected',
+  'from',
+  'paid',
+  'send',
+  'sent',
   'account',
   'customer',
   'customers',
@@ -109,7 +124,7 @@ export function cleanExtractedCustomerName(rawName: string): string {
   let text = rawName
     .trim()
     .replace(
-      /^(?:mr\.?|mrs\.?|ms\.?|a\s+customer\s+named|a\s+customer\s+called|customer\s+named|customer\s+called|customer|named|called)\s+/i,
+      /^(?:please\s+record\s+that|please\s+record|please\s+add|please\s+note|record\s+that|note\s+that|add\s+that|mr\.?|mrs\.?|ms\.?|a\s+customer\s+named|a\s+customer\s+called|customer\s+named|customer\s+called|customer|named|called)\s+/i,
       ''
     )
     .replace(

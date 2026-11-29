@@ -2,50 +2,88 @@ export type UserLanguage = 'english' | 'hindi' | 'hinglish';
 export type PreferredLanguage = 'english' | 'auto' | 'hinglish' | 'hindi';
 
 export function getStoredLanguagePreference(): PreferredLanguage {
-  return 'english';
+  try {
+    const stored = localStorage.getItem('notibook_lang_pref');
+    if (stored && ['english', 'auto', 'hinglish', 'hindi'].includes(stored)) {
+      return stored as PreferredLanguage;
+    }
+  } catch {}
+  return 'auto';
 }
 
-export function setStoredLanguagePreference(_pref: PreferredLanguage): void {
-  // Phase 1: English-only mode. Kept modular for future multilingual expansion.
+export function setStoredLanguagePreference(pref: PreferredLanguage): void {
+  try {
+    localStorage.setItem('notibook_lang_pref', pref);
+  } catch {}
 }
+
+// Hindi/Devanagari character detection
+const HINDI_DEVANAGARI_RE = /[\u0900-\u097F]/;
+// Common Hindi words in Roman script (Hinglish markers) - distinct words only, never pure English words like "save"
+const HINGLISH_WORDS_RE = /\b(rupaye|rupee|mujhe|denge|diya|dena|chahiye|hai|hain|ka|ke|ki|ko|ne|se|yeh|woh|kya|aur|nahi|theek|accha|haan|bata|likho|rakho|karo|kardo|likh|daal|daalo|batao|bolta|suno|sunlo|suniye|sunna|bol|bolo|bhai|yaar|arrey|oye|jee|ji)\b/i;
 
 /**
- * Phase 1: English-only mode.
- * Kept modular so language detection can be plugged in later without changing callers.
+ * Detect language from text. Returns 'hindi', 'hinglish', or 'english'.
  */
-export function detectLanguage(_text?: string, _preferredLang?: PreferredLanguage): UserLanguage {
+export function detectLanguage(text?: string, _preferredLang?: PreferredLanguage): UserLanguage {
+  if (!text || text.trim().length === 0) return 'english';
+  const t = text.trim();
+  if (HINDI_DEVANAGARI_RE.test(t)) return 'hindi';
+  if (HINGLISH_WORDS_RE.test(t)) return 'hinglish';
   return 'english';
 }
 
 export function formatLocalizedResponse(
-  _lang: UserLanguage,
+  lang: UserLanguage,
   templates: {
     hindi?: string;
     hinglish?: string;
     english: string;
   }
 ): string {
+  if (lang === 'hindi' && templates.hindi) return templates.hindi;
+  if (lang === 'hinglish' && templates.hinglish) return templates.hinglish;
   return templates.english;
 }
 
-export function getWakeGreetingText(_lang?: UserLanguage): string {
+export function getWakeGreetingText(lang?: UserLanguage): string {
+  if (lang === 'hindi') return 'हाँ, मैं सुन रहा हूँ।';
+  if (lang === 'hinglish') return 'Haan, main sun raha hoon.';
   return 'Yes, I am listening.';
 }
 
 export function toDevanagariForHindiTTS(text: string): string {
-  return prepareEnglishForTTS(text);
+  return prepareTextForTTS(text, 'hindi');
 }
 
 export function prepareEnglishForTTS(text: string): string {
+  return prepareTextForTTS(text, 'english');
+}
+
+export function prepareTextForTTS(text: string, lang?: string): string {
   if (!text) return '';
   let processed = text;
 
-  processed = processed.replace(/₹\s*(\d+(?:,\d+)*(?:\.\d+)?)/g, (_, num) => {
-    return `${String(num).replace(/,/g, '')} rupees`;
-  });
+  const isHindiOrHinglish = lang === 'hindi' || lang === 'hinglish' || /[\u0900-\u097F]/.test(text);
+
+  if (isHindiOrHinglish) {
+    if (/[\u0900-\u097F]/.test(processed)) {
+      processed = processed.replace(/₹\s*(\d+(?:,\d+)*(?:\.\d+)?)/g, (_, num) => {
+        return `${String(num).replace(/,/g, '')} रुपये`;
+      });
+    } else {
+      processed = processed.replace(/₹\s*(\d+(?:,\d+)*(?:\.\d+)?)/g, (_, num) => {
+        return `${String(num).replace(/,/g, '')} rupees`;
+      });
+    }
+  } else {
+    processed = processed.replace(/₹\s*(\d+(?:,\d+)*(?:\.\d+)?)/g, (_, num) => {
+      return `${String(num).replace(/,/g, '')} rupees`;
+    });
+  }
 
   processed = processed.replace(/#INV-(\d+)/gi, 'Invoice $1');
-  processed = processed.replace(/["'`]/g, '');
+  processed = processed.replace(/[*#`_~]/g, '');
   return processed.replace(/\s+/g, ' ').trim();
 }
 
@@ -59,6 +97,87 @@ export const LocalizedClarifications = {
   genericError: (details: string, _lang?: UserLanguage) =>
     `Sorry, this action could not be completed: ${details}`,
 };
+
+export interface BalanceDisplayInfo {
+  prevLabel: string;
+  prevAmount: number;
+  prevFormatted: string;
+  newLabel: string;
+  newAmount: number;
+  newFormatted: string;
+  statusSummary: string;
+  isPayable: boolean;
+  isReceivable: boolean;
+  isSettled: boolean;
+}
+
+/**
+ * Returns formatted positive amounts and intuitive labels for Payable and Receivable states.
+ * - Always displays amounts positively (e.g. Previous Payable ₹0 → New Payable ₹1,000).
+ * - Generates clear natural-language statements (e.g. "You owe Amit ₹1,000." or "Amit owes you ₹750.").
+ */
+export function getBalanceDisplayInfo(
+  prevBal: number,
+  newBal: number,
+  personName: string,
+  intent?: string,
+  lang: 'english' | 'hindi' | 'hinglish' = 'english'
+): BalanceDisplayInfo {
+  const isHi = lang === 'hindi';
+  const isPayableIntent = intent === 'ADD_PAYABLE' || intent === 'ADD_PAYMENT_GIVEN';
+  const isReceivableIntent = intent === 'ADD_RECEIVABLE' || intent === 'CREATE_SALE';
+
+  // Format Previous Balance
+  let prevLabel = isHi ? 'पिछला हिसाब' : 'Previous Balance';
+  const prevAmount = Math.abs(prevBal);
+
+  if (prevBal < 0) {
+    prevLabel = isHi ? 'पिछली देनदारी (Payable)' : 'Previous Payable';
+  } else if (prevBal > 0) {
+    prevLabel = isHi ? 'पिछली लेनदारी (Receivable)' : 'Previous Receivable';
+  } else {
+    if (isPayableIntent) {
+      prevLabel = isHi ? 'पिछली देनदारी (Payable)' : 'Previous Payable';
+    } else if (isReceivableIntent) {
+      prevLabel = isHi ? 'पिछली लेनदारी (Receivable)' : 'Previous Receivable';
+    }
+  }
+
+  // Format New Balance
+  const newAmount = Math.abs(newBal);
+  let newLabel = isHi ? 'नया हिसाब' : 'New Balance';
+  let statusSummary = '';
+
+  if (newBal < 0) {
+    newLabel = isHi ? 'नई देनदारी (Payable)' : 'New Payable';
+    statusSummary = isHi
+      ? `आपको ${personName} को ₹${newAmount.toLocaleString('en-IN')} देने हैं।`
+      : `You owe ${personName} ₹${newAmount.toLocaleString('en-IN')}.`;
+  } else if (newBal > 0) {
+    newLabel = isHi ? 'नई लेनदारी (Receivable)' : 'New Receivable';
+    statusSummary = isHi
+      ? `${personName} से आपको ₹${newAmount.toLocaleString('en-IN')} लेने हैं।`
+      : `${personName} owes you ₹${newAmount.toLocaleString('en-IN')}.`;
+  } else {
+    newLabel = isHi ? 'नया हिसाब' : 'New Balance';
+    statusSummary = isHi
+      ? `${personName} का खाता पूरी तरह चुकता है।`
+      : `Account with ${personName} is fully settled.`;
+  }
+
+  return {
+    prevLabel,
+    prevAmount,
+    prevFormatted: `₹${prevAmount.toLocaleString('en-IN')}`,
+    newLabel,
+    newAmount,
+    newFormatted: `₹${newAmount.toLocaleString('en-IN')}`,
+    statusSummary,
+    isPayable: newBal < 0,
+    isReceivable: newBal > 0,
+    isSettled: newBal === 0,
+  };
+}
 
 export function cleanPartyOrCustomerName(name: string): string {
   if (!name) return '';
@@ -192,8 +311,54 @@ export function isConfirmationUtterance(text: string): boolean {
     'correct',
     'that is correct',
     'right',
+    'acchajee',
+    'accha jee',
+    'accha ji',
+    'acchajee save',
+    'acchajee save 1',
+    'accha ji save',
+    'save 1',
+    // Hindi / Hinglish phrases
+    'haan',
+    'haan ji',
+    'haanji',
+    'ha',
+    'save karo',
+    'save kardo',
+    'haan save karo',
+    'haan save kardo',
+    'theek hai',
+    'accha',
+    'kardo',
+    'kar do',
+    'likh lo',
+    'likho',
+    'daal do',
+    'हाँ',
+    'हां',
+    'हाँ जी',
+    'हां जी',
+    'हाँ सेव कर दो',
+    'हां सेव कर दो',
+    'हाँ सेव करो',
+    'हां सेव करो',
+    'सेव कर दो',
+    'सेव करो',
+    'कर दो',
+    'करो',
+    'ठीक है',
+    'लिख लो',
+    'दर्ज कर दो',
+    'दर्ज करो',
+    'कन्फर्म',
+    'कन्फर्म करो',
+    'सेव',
   ]);
-  return exactConfirmations.has(clean);
+  if (exactConfirmations.has(clean)) return true;
+  // Also check if text starts with affirmative Hindi/English words
+  if (/^(haan|haanji|yes|save|haan save|हाँ|हां|सेव|acchajee|accha\s*ji|theek\s*hai)\b/i.test(clean)) return true;
+  if (/\b(acchajee|accha\s*ji|theek\s*hai)?\s*save\s*(it|this|1|one|karo|kardo|kar\s*do)?\b/i.test(clean)) return true;
+  return false;
 }
 
 export function isCancellationUtterance(text: string): boolean {
@@ -212,6 +377,30 @@ export function isCancellationUtterance(text: string): boolean {
     'discard',
     'no cancel',
     'do not save',
+    // Hindi / Hinglish phrases
+    'nahi',
+    'nahin',
+    'nahi karo',
+    'nahi karna',
+    'mat karo',
+    'mat save karo',
+    'cancel karo',
+    'cancel kardo',
+    'radd karo',
+    'radd kardo',
+    'rehne do',
+    'nahin rehne do',
+    'नहीं',
+    'मत करो',
+    'मत सेव करो',
+    'रद्द करो',
+    'रद्द कर दो',
+    'रहने दो',
+    'कैंसिल',
+    'कैंसिल करो',
+    'कैंसिल कर दो',
   ]);
-  return exactCancellations.has(clean);
+  if (exactCancellations.has(clean)) return true;
+  if (/^(nahi|no|cancel|mat|नहीं|रद्द|कैंसिल)\b/i.test(clean)) return true;
+  return false;
 }

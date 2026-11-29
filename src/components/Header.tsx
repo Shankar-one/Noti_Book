@@ -8,8 +8,7 @@ import {
   Sparkles, 
   Layers,
   Volume2,
-  Globe,
-  Radio
+  Globe
 } from 'lucide-react';
 import { voiceSession } from '../voice';
 import { VoiceState } from '../voice/types';

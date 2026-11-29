@@ -146,6 +146,7 @@ export class VoiceSessionManager {
   }
 
   public async start(): Promise<void> {
+    this.orchestrator.getAudioManager().unlockAudioContext();
     if (this.getState() !== 'IDLE' && this.getState() !== 'ERROR') {
       return;
     }
@@ -164,6 +165,7 @@ export class VoiceSessionManager {
   }
 
   public async toggle(): Promise<void> {
+    this.orchestrator.getAudioManager().unlockAudioContext();
     await this.orchestrator.toggleSession();
   }
 
@@ -191,9 +193,7 @@ export class VoiceSessionManager {
   }
 
   public async sendManualUtterance(text: string): Promise<void> {
-    if (this.getState() === 'IDLE') {
-      await this.orchestrator.startActiveSession();
-    }
+    this.orchestrator.getAudioManager().unlockAudioContext();
     await this.orchestrator.handleFinalUserUtterance(text);
   }
 
@@ -220,3 +220,6 @@ export class VoiceSessionManager {
 }
 
 export const voiceSession = VoiceSessionManager.getInstance();
+if (typeof window !== 'undefined') {
+  (window as any).__voiceSession = voiceSession;
+}

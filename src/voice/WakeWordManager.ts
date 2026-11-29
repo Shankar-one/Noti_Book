@@ -120,9 +120,8 @@ export class SpeechWakeWordProvider implements WakeWordProvider {
   private safeStart() {
     if (!this.isRunning || this.isListening || this.isStarting) return;
 
-    if (!this.recognition) {
-      this.initRecognition();
-    }
+    // Always create a fresh, clean instance to avoid Chromium aborted state bugs
+    this.initRecognition();
 
     if (!this.recognition) return;
 
@@ -131,13 +130,9 @@ export class SpeechWakeWordProvider implements WakeWordProvider {
       this.recognition.start();
     } catch (err: any) {
       this.isStarting = false;
-      // If recognition is already started, mark listening
-      if (err.name === 'InvalidStateError' || (err.message && err.message.includes('already started'))) {
-        this.isListening = true;
-      } else {
-        // Retry with backoff
-        this.scheduleRestart(400);
-      }
+      this.isListening = false;
+      // If recognition cannot start immediately, schedule clean restart
+      this.scheduleRestart(400);
     }
   }
 
@@ -146,7 +141,6 @@ export class SpeechWakeWordProvider implements WakeWordProvider {
     // Periodically verify wake-word health
     this.watchdogInterval = setInterval(() => {
       if (this.isRunning && !this.isListening && !this.isStarting) {
-        console.log('[WakeWord Watchdog] Re-arming wake word listener');
         this.safeStart();
       }
     }, 1500);
@@ -168,6 +162,8 @@ export class SpeechWakeWordProvider implements WakeWordProvider {
 
   public async start(): Promise<void> {
     this.isRunning = true;
+    this.isStarting = false;
+    this.isListening = false;
     this.safeStart();
   }
 
@@ -181,11 +177,13 @@ export class SpeechWakeWordProvider implements WakeWordProvider {
     }
     if (this.recognition) {
       try {
+        this.recognition.onstart = null;
+        this.recognition.onresult = null;
+        this.recognition.onerror = null;
+        this.recognition.onend = null;
         this.recognition.abort();
       } catch {}
-      try {
-        this.recognition.stop();
-      } catch {}
+      this.recognition = null;
     }
   }
 

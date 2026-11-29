@@ -1,4 +1,4 @@
-import { detectLanguage, toDevanagariForHindiTTS, prepareEnglishForTTS } from './LanguageUtils';
+import { detectLanguage, toDevanagariForHindiTTS, prepareEnglishForTTS, prepareTextForTTS } from './LanguageUtils';
 
 export class AudioManager {
   private mediaStream: MediaStream | null = null;
@@ -12,6 +12,7 @@ export class AudioManager {
   private recordingMimeType: string = 'audio/webm';
   private isCapturing: boolean = false;
   private isPlaying: boolean = false;
+  private hasAudioActivity: boolean = false;
   private nextStartTime: number = 0;
   private activeSources: AudioBufferSourceNode[] = [];
   private onAudioChunkCallback?: (base64Chunk: string) => void;
@@ -97,6 +98,27 @@ export class AudioManager {
     }
   }
 
+  public unlockAudioContext(): void {
+    if (typeof window === 'undefined') return;
+    try {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (!this.inputAudioCtx || this.inputAudioCtx.state === 'closed') {
+        this.inputAudioCtx = new AudioCtx();
+      }
+      if (this.inputAudioCtx.state === 'suspended') {
+        this.inputAudioCtx.resume().catch(() => {});
+      }
+      if (!this.outputAudioCtx || this.outputAudioCtx.state === 'closed') {
+        this.outputAudioCtx = new AudioCtx({ sampleRate: 24000 });
+      }
+      if (this.outputAudioCtx.state === 'suspended') {
+        this.outputAudioCtx.resume().catch(() => {});
+      }
+    } catch (e) {
+      console.warn('[AudioManager] unlockAudioContext error:', e);
+    }
+  }
+
   public async startCapture(
     onChunk: (base64Chunk: string) => void,
     onVolume?: (volume: number) => void
@@ -107,41 +129,69 @@ export class AudioManager {
     this.onVolumeChangeCallback = onVolume;
 
     try {
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      this.inputAudioCtx = new AudioCtx({ sampleRate: 16000 });
-      if (this.inputAudioCtx.state === 'suspended') {
-        await this.inputAudioCtx.resume();
+      this.unlockAudioContext();
+      if (this.inputAudioCtx && this.inputAudioCtx.state === 'suspended') {
+        this.inputAudioCtx.resume().catch(() => {});
       }
 
       this.mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
-          sampleRate: 16000,
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
         },
       });
 
+      this.isCapturing = true;
+
+      if (!this.inputAudioCtx || this.inputAudioCtx.state === 'closed') {
+        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+        this.inputAudioCtx = new AudioCtx();
+      }
+      if (this.inputAudioCtx.state === 'suspended') {
+        this.inputAudioCtx.resume().catch(() => {});
+      }
+
+      this.hasAudioActivity = false;
       this.source = this.inputAudioCtx.createMediaStreamSource(this.mediaStream);
       this.processor = this.inputAudioCtx.createScriptProcessor(4096, 1, 1);
       this.analyser = this.inputAudioCtx.createAnalyser();
       this.analyser.fftSize = 64;
 
+      // Connect microphone stream directly to processor for zero-attenuation PCM capture
+      this.source.connect(this.processor);
       this.source.connect(this.analyser);
-      this.analyser.connect(this.processor);
+
       // Mute loopback gain so user does NOT hear delayed audio feedback in their speakers
       const muteGain = this.inputAudioCtx.createGain();
       muteGain.gain.value = 0;
       this.processor.connect(muteGain);
       muteGain.connect(this.inputAudioCtx.destination);
 
+      // Pin processor to window to prevent garbage collection in Chrome
+      if (typeof window !== 'undefined') {
+        (window as any).__notibook_audio_processor = this.processor;
+      }
+
       this.processor.onaudioprocess = (e) => {
         if (!this.isCapturing) return;
         const inputData = e.inputBuffer.getChannelData(0);
-        const pcm16 = this.floatTo16BitPCM(inputData);
+
+        // Hardware-level energy calculation (RMS) to detect real human voice activity
+        let sumSq = 0;
+        for (let i = 0; i < inputData.length; i++) {
+          sumSq += inputData[i] * inputData[i];
+        }
+        const rms = Math.sqrt(sumSq / inputData.length);
+        if (rms > 0.012) {
+          this.hasAudioActivity = true;
+        }
+
+        const actualRate = this.inputAudioCtx?.sampleRate || e.inputBuffer.sampleRate || 48000;
+        const pcm16 = this.downsampleTo16k(inputData, actualRate);
         const base64 = this.arrayBufferToBase64(pcm16.buffer as ArrayBuffer);
-        if (this.onAudioChunkCallback) {
+        if (this.onAudioChunkCallback && pcm16.length > 0) {
           this.onAudioChunkCallback(base64);
         }
       };
@@ -201,36 +251,100 @@ export class AudioManager {
     }
     if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
       try {
+        if (this.mediaRecorder.state === 'recording') {
+          this.mediaRecorder.requestData();
+        }
         this.mediaRecorder.stop();
       } catch {}
       this.mediaRecorder = null;
     }
     if (this.mediaStream) {
-      this.mediaStream.getTracks().forEach((t) => t.stop());
+      this.mediaStream.getTracks().forEach((t) => {
+        try { t.stop(); } catch {}
+      });
       this.mediaStream = null;
     }
     if (this.processor) {
-      this.processor.disconnect();
+      try { this.processor.disconnect(); } catch {}
       this.processor = null;
+      if (typeof window !== 'undefined') {
+        try {
+          delete (window as any).__notibook_audio_processor;
+        } catch {}
+      }
     }
     if (this.source) {
-      this.source.disconnect();
+      try { this.source.disconnect(); } catch {}
       this.source = null;
     }
     if (this.analyser) {
-      this.analyser.disconnect();
+      try { this.analyser.disconnect(); } catch {}
       this.analyser = null;
     }
-    if (this.inputAudioCtx) {
-      this.inputAudioCtx.close().catch(() => {});
-      this.inputAudioCtx = null;
+  }
+
+  public async stopCaptureAsync(): Promise<void> {
+    this.isCapturing = false;
+    if (this.volumeInterval) {
+      clearInterval(this.volumeInterval);
+      this.volumeInterval = undefined;
+    }
+    if (this.mediaRecorder && this.mediaRecorder.state === 'recording') {
+      try {
+        this.mediaRecorder.requestData();
+      } catch {}
+      // Brief tick to allow ondataavailable to deliver the final audio packet
+      await new Promise((r) => setTimeout(r, 60));
+      try {
+        this.mediaRecorder.stop();
+      } catch {}
+      this.mediaRecorder = null;
+    } else if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
+      try { this.mediaRecorder.stop(); } catch {}
+      this.mediaRecorder = null;
+    }
+    if (this.mediaStream) {
+      this.mediaStream.getTracks().forEach((t) => {
+        try { t.stop(); } catch {}
+      });
+      this.mediaStream = null;
+    }
+    if (this.processor) {
+      try { this.processor.disconnect(); } catch {}
+      this.processor = null;
+      if (typeof window !== 'undefined') {
+        try {
+          delete (window as any).__notibook_audio_processor;
+        } catch {}
+      }
+    }
+    if (this.source) {
+      try { this.source.disconnect(); } catch {}
+      this.source = null;
+    }
+    if (this.analyser) {
+      try { this.analyser.disconnect(); } catch {}
+      this.analyser = null;
     }
   }
 
   /**
-   * Retrieves the recorded audio as base64 string
+   * Retrieves the recorded audio as base64 string only if real human audio activity was detected.
+   * Completely rejects silent or empty background noise.
    */
   public async getRecordedAudioBase64(): Promise<{ base64: string; mimeType: string } | null> {
+    if (!this.hasAudioActivity) {
+      console.log('[AudioManager] Ignoring audio fallback: no voice activity detected (silence)');
+      return null;
+    }
+
+    if (this.mediaRecorder && this.mediaRecorder.state === 'recording') {
+      try {
+        this.mediaRecorder.requestData();
+      } catch {}
+      // Give the event loop time to process ondataavailable
+      await new Promise((r) => setTimeout(r, 60));
+    }
     if (this.recordedChunks.length === 0) return null;
     try {
       const blob = new Blob(this.recordedChunks, { type: this.recordingMimeType });
@@ -245,6 +359,11 @@ export class AudioManager {
 
   public resetRecordedAudio(): void {
     this.recordedChunks = [];
+    this.hasAudioActivity = false;
+  }
+
+  public getHasAudioActivity(): boolean {
+    return this.hasAudioActivity;
   }
 
   /**
@@ -278,7 +397,10 @@ export class AudioManager {
   public playWakeChime(): void {
     try {
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      const ctx = new AudioCtx();
+      const ctx = this.outputAudioCtx || this.inputAudioCtx || new AudioCtx();
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = 'sine';
@@ -367,7 +489,7 @@ export class AudioManager {
    */
   public async speakText(
     text: string,
-    _lang?: 'hindi' | 'hinglish' | 'english' | string,
+    lang?: 'hindi' | 'hinglish' | 'english' | string,
     onEnd?: () => void
   ): Promise<void> {
     this.interruptPlayback();
@@ -378,18 +500,19 @@ export class AudioManager {
       return;
     }
 
-    const spokenText = prepareEnglishForTTS(rawText);
+    const effectiveLang = (lang || detectLanguage(rawText) || 'english') as 'hindi' | 'hinglish' | 'english';
+    const spokenText = prepareTextForTTS(rawText, effectiveLang);
 
-    // 1. Primary: Server-side neural English voice (/api/voice/tts)
+    // 1. Primary: Server-side Sarvam AI Bulbul neural voice (/api/voice/tts)
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 3500);
+      const timeoutId = setTimeout(() => controller.abort(), 7000);
       const res = await fetch('/api/voice/tts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           text: spokenText,
-          lang: 'english',
+          lang: effectiveLang,
         }),
         signal: controller.signal,
       });
@@ -406,7 +529,7 @@ export class AudioManager {
       console.warn('[AudioManager] Server TTS unavailable, falling back to browser synthesis:', err);
     }
 
-    // 2. Fallback: Browser SpeechSynthesis with natural English voice
+    // 2. Fallback: Browser SpeechSynthesis with natural voice
     const voices = await this.waitForVoices();
     return new Promise((resolve) => {
       if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
@@ -417,21 +540,30 @@ export class AudioManager {
 
       window.speechSynthesis.cancel();
 
-      let targetLang = 'en-US';
-      const chosenVoice =
-        voices.find(
-          (v) =>
-            (v.lang === 'en-US' || v.lang === 'en-GB' || v.lang === 'en-IN') &&
-            (v.name.includes('Google') || v.name.includes('Natural') || v.name.includes('Samantha') || v.name.includes('Aria') || v.name.includes('Jenny'))
-        ) ||
-        voices.find((v) => v.lang === 'en-US' || v.lang === 'en-GB') ||
-        voices.find((v) => v.lang.toLowerCase().startsWith('en'));
+      let targetLang = effectiveLang === 'hindi' ? 'hi-IN' : 'en-IN';
+      let chosenVoice: SpeechSynthesisVoice | undefined;
+
+      if (effectiveLang === 'hindi') {
+        chosenVoice =
+          voices.find((v) => v.lang === 'hi-IN' || v.lang.startsWith('hi')) ||
+          voices.find((v) => v.lang === 'en-IN');
+      } else {
+        chosenVoice =
+          voices.find(
+            (v) =>
+              (v.lang === 'en-IN' || v.lang === 'en-US' || v.lang === 'en-GB') &&
+              (v.name.includes('Google') || v.name.includes('Natural') || v.name.includes('Ravi') || v.name.includes('Heera'))
+          ) ||
+          voices.find((v) => v.lang === 'en-IN') ||
+          voices.find((v) => v.lang === 'en-US');
+      }
+
       if (chosenVoice?.lang) {
         targetLang = chosenVoice.lang;
       }
 
       const utterance = new SpeechSynthesisUtterance(spokenText);
-      utterance.rate = 1.0;
+      utterance.rate = 0.95;
       utterance.pitch = 1.0;
       utterance.lang = targetLang;
       if (chosenVoice) {
@@ -540,6 +672,32 @@ export class AudioManager {
     }
   }
 
+  private downsampleTo16k(input: Float32Array, inputSampleRate: number): Int16Array {
+    if (!inputSampleRate || inputSampleRate === 16000) {
+      return this.floatTo16BitPCM(input);
+    }
+    const sampleRateRatio = inputSampleRate / 16000;
+    const newLength = Math.round(input.length / sampleRateRatio);
+    const result = new Int16Array(newLength);
+    let offsetResult = 0;
+    let offsetInput = 0;
+    while (offsetResult < result.length) {
+      const nextOffsetInput = Math.round((offsetResult + 1) * sampleRateRatio);
+      let accum = 0;
+      let count = 0;
+      for (let i = offsetInput; i < nextOffsetInput && i < input.length; i++) {
+        accum += input[i];
+        count++;
+      }
+      const sample = count > 0 ? accum / count : 0;
+      const s = Math.max(-1, Math.min(1, sample));
+      result[offsetResult] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      offsetResult++;
+      offsetInput = nextOffsetInput;
+    }
+    return result;
+  }
+
   private floatTo16BitPCM(input: Float32Array): Int16Array {
     const output = new Int16Array(input.length);
     for (let i = 0; i < input.length; i++) {
@@ -550,11 +708,12 @@ export class AudioManager {
   }
 
   private arrayBufferToBase64(buffer: ArrayBuffer): string {
-    let binary = '';
     const bytes = new Uint8Array(buffer);
     const len = bytes.byteLength;
-    for (let i = 0; i < len; i++) {
-      binary += String.fromCharCode(bytes[i]);
+    let binary = '';
+    const chunkSize = 0x8000;
+    for (let i = 0; i < len; i += chunkSize) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + chunkSize, len)) as any);
     }
     return window.btoa(binary);
   }

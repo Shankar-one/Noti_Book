@@ -1,0 +1,17 @@
+services:
+  notibook:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: notibook-app
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      - NODE_ENV=production
+      # Optional external API keys (app operates in complete offline demo mode if not provided)
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - SARVAM_API_KEY=${SARVAM_API_KEY:-}
+      - VITE_SUPABASE_URL=${VITE_SUPABASE_URL:-}
+      - VITE_SUPABASE_ANON_KEY=${VITE_SUPABASE_ANON_KEY:-}
+    restart: unless-stopped

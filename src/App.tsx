@@ -94,22 +94,23 @@ export default function App() {
     return saved ? JSON.parse(saved) : defaultShopSettings;
   });
 
-  const [customers, setCustomers] = useState<Customer[]>(() => {
-    const saved = localStorage.getItem('notibook_customers');
-    return saved ? JSON.parse(saved) : sampleCustomers;
+  // Clean State Data (starts completely empty with NO mock sample entries)
+  const [cleanCustomers, setCleanCustomers] = useState<Customer[]>(() => {
+    const saved = localStorage.getItem('notibook_clean_customers');
+    return saved ? JSON.parse(saved) : [];
   });
-
-  const [customerTransactions, setCustomerTransactions] = useState<Record<string, CustomerTransaction[]>>(() => {
-    const saved = localStorage.getItem('notibook_customer_txs');
-    return saved ? JSON.parse(saved) : sampleCustomerTransactions;
+  const [cleanCustomerTransactions, setCleanCustomerTransactions] = useState<Record<string, CustomerTransaction[]>>(() => {
+    const saved = localStorage.getItem('notibook_clean_customer_txs');
+    return saved ? JSON.parse(saved) : {};
   });
-
-  const [transactions, setTransactions] = useState<Transaction[]>(() => {
-    const saved = localStorage.getItem('notibook_transactions');
-    return saved ? JSON.parse(saved) : sampleTransactions;
+  const [cleanTransactions, setCleanTransactions] = useState<Transaction[]>(() => {
+    const saved = localStorage.getItem('notibook_clean_transactions');
+    return saved ? JSON.parse(saved) : [];
   });
-
-  // Clean State Product & Stock Movements (initially empty)
+  const [cleanInvoices, setCleanInvoices] = useState<Invoice[]>(() => {
+    const saved = localStorage.getItem('notibook_clean_invoices');
+    return saved ? JSON.parse(saved) : [];
+  });
   const [cleanProducts, setCleanProducts] = useState<Product[]>(() => {
     const saved = localStorage.getItem('notibook_clean_products');
     return saved ? JSON.parse(saved) : [];
@@ -119,7 +120,23 @@ export default function App() {
     return saved ? JSON.parse(saved) : [];
   });
 
-  // Populated State Product & Stock Movements (seeded with sample products)
+  // Populated State Data (seeded with sample demo data)
+  const [populatedCustomers, setPopulatedCustomers] = useState<Customer[]>(() => {
+    const saved = localStorage.getItem('notibook_populated_customers') || localStorage.getItem('notibook_customers');
+    return saved ? JSON.parse(saved) : sampleCustomers;
+  });
+  const [populatedCustomerTransactions, setPopulatedCustomerTransactions] = useState<Record<string, CustomerTransaction[]>>(() => {
+    const saved = localStorage.getItem('notibook_populated_customer_txs') || localStorage.getItem('notibook_customer_txs');
+    return saved ? JSON.parse(saved) : sampleCustomerTransactions;
+  });
+  const [populatedTransactions, setPopulatedTransactions] = useState<Transaction[]>(() => {
+    const saved = localStorage.getItem('notibook_populated_transactions') || localStorage.getItem('notibook_transactions');
+    return saved ? JSON.parse(saved) : sampleTransactions;
+  });
+  const [populatedInvoices, setPopulatedInvoices] = useState<Invoice[]>(() => {
+    const saved = localStorage.getItem('notibook_populated_invoices') || localStorage.getItem('notibook_invoices');
+    return saved ? JSON.parse(saved) : sampleInvoices;
+  });
   const [populatedProducts, setPopulatedProducts] = useState<Product[]>(() => {
     const saved = localStorage.getItem('notibook_populated_products') || localStorage.getItem('notibook_products');
     return saved ? JSON.parse(saved) : sampleProducts;
@@ -132,11 +149,47 @@ export default function App() {
     ];
   });
 
-  // Active products and stock movements derived from selected display state
+  // Active business data derived from selected display state (Clean has 0 sample entries; Populated has sample demo data)
+  const customers = isPopulatedState ? populatedCustomers : cleanCustomers;
+  const customerTransactions = isPopulatedState ? populatedCustomerTransactions : cleanCustomerTransactions;
+  const transactions = isPopulatedState ? populatedTransactions : cleanTransactions;
+  const invoices = isPopulatedState ? populatedInvoices : cleanInvoices;
   const products = isPopulatedState ? populatedProducts : cleanProducts;
   const stockMovements = isPopulatedState ? populatedStockMovements : cleanStockMovements;
 
   // State-aware setters: updates the active display state's dataset without leaking into the other
+  const setCustomers = (updater: Customer[] | ((prev: Customer[]) => Customer[])) => {
+    if (isPopulatedState) {
+      setPopulatedCustomers(updater);
+    } else {
+      setCleanCustomers(updater);
+    }
+  };
+
+  const setCustomerTransactions = (updater: Record<string, CustomerTransaction[]> | ((prev: Record<string, CustomerTransaction[]>) => Record<string, CustomerTransaction[]>)) => {
+    if (isPopulatedState) {
+      setPopulatedCustomerTransactions(updater);
+    } else {
+      setCleanCustomerTransactions(updater);
+    }
+  };
+
+  const setTransactions = (updater: Transaction[] | ((prev: Transaction[]) => Transaction[])) => {
+    if (isPopulatedState) {
+      setPopulatedTransactions(updater);
+    } else {
+      setCleanTransactions(updater);
+    }
+  };
+
+  const setInvoices = (updater: Invoice[] | ((prev: Invoice[]) => Invoice[])) => {
+    if (isPopulatedState) {
+      setPopulatedInvoices(updater);
+    } else {
+      setCleanInvoices(updater);
+    }
+  };
+
   const setProducts = (updater: Product[] | ((prev: Product[]) => Product[])) => {
     if (isPopulatedState) {
       setPopulatedProducts(updater);
@@ -152,11 +205,6 @@ export default function App() {
       setCleanStockMovements(updater);
     }
   };
-
-  const [invoices, setInvoices] = useState<Invoice[]>(() => {
-    const saved = localStorage.getItem('notibook_invoices');
-    return saved ? JSON.parse(saved) : sampleInvoices;
-  });
 
   // Modal States
   const [isAddCustomerOpen, setIsAddCustomerOpen] = useState(false);
@@ -189,17 +237,42 @@ export default function App() {
     localStorage.setItem('notibook_settings', JSON.stringify(settings));
   }, [settings]);
 
+  // Sync datasets to localStorage
   useEffect(() => {
-    localStorage.setItem('notibook_customers', JSON.stringify(customers));
-  }, [customers]);
+    localStorage.setItem('notibook_clean_customers', JSON.stringify(cleanCustomers));
+  }, [cleanCustomers]);
 
   useEffect(() => {
-    localStorage.setItem('notibook_customer_txs', JSON.stringify(customerTransactions));
-  }, [customerTransactions]);
+    localStorage.setItem('notibook_populated_customers', JSON.stringify(populatedCustomers));
+    localStorage.setItem('notibook_customers', JSON.stringify(populatedCustomers));
+  }, [populatedCustomers]);
 
   useEffect(() => {
-    localStorage.setItem('notibook_transactions', JSON.stringify(transactions));
-  }, [transactions]);
+    localStorage.setItem('notibook_clean_transactions', JSON.stringify(cleanTransactions));
+  }, [cleanTransactions]);
+
+  useEffect(() => {
+    localStorage.setItem('notibook_populated_transactions', JSON.stringify(populatedTransactions));
+    localStorage.setItem('notibook_transactions', JSON.stringify(populatedTransactions));
+  }, [populatedTransactions]);
+
+  useEffect(() => {
+    localStorage.setItem('notibook_clean_customer_txs', JSON.stringify(cleanCustomerTransactions));
+  }, [cleanCustomerTransactions]);
+
+  useEffect(() => {
+    localStorage.setItem('notibook_populated_customer_txs', JSON.stringify(populatedCustomerTransactions));
+    localStorage.setItem('notibook_customer_txs', JSON.stringify(populatedCustomerTransactions));
+  }, [populatedCustomerTransactions]);
+
+  useEffect(() => {
+    localStorage.setItem('notibook_clean_invoices', JSON.stringify(cleanInvoices));
+  }, [cleanInvoices]);
+
+  useEffect(() => {
+    localStorage.setItem('notibook_populated_invoices', JSON.stringify(populatedInvoices));
+    localStorage.setItem('notibook_invoices', JSON.stringify(populatedInvoices));
+  }, [populatedInvoices]);
 
   useEffect(() => {
     localStorage.setItem('notibook_is_populated_state', JSON.stringify(isPopulatedState));

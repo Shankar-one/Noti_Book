@@ -108,7 +108,23 @@ Configure these as server-side environment variables in the hosting dashboard. D
 
 `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` are optional Supabase browser configuration values. The Supabase anon/publishable key is not a private service-role key; never configure a Supabase service-role key in the frontend or in any `VITE_*` variable.
 
-### Deploy with Docker
+### Quick Evaluation with Docker (Zero API Keys Required)
+
+Judges can run and evaluate NotiBook immediately without requiring any private API keys:
+
+```bash
+git clone https://github.com/Shankar-one/Noti_Book.git
+cd Noti_Book
+docker compose up --build
+```
+
+- **Application URL:** [http://localhost:3000](http://localhost:3000)
+- **Health Check Endpoint:** `GET http://localhost:3000/healthz` (Returns HTTP 200 `{"status":"ok"}`)
+- **Demo Credentials:** Username `demo`, Password `demo123`
+
+The core merchant workspace, POS billing, digital ledger, customers, inventory, and thermal receipts work out-of-the-box in zero-config offline mode!
+
+### Deploy with Docker (With Full Voice AI)
 
 The repository includes a production-ready `Dockerfile` and `docker-compose.yml`.
 

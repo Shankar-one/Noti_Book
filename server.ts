@@ -76,7 +76,7 @@ const ai = apiKey
   : null;
 
 // In-memory persistent database store (with fallback default mock data)
-let customers = [
+let populatedCustomers = [
   { id: 'cust-1', name: 'Rahul Sharma', phone: '+91 98201 12345', address: 'Sector 4, Andheri East', balance: 2450, lastTransactionDate: '2024-06-17', status: 'due', createdAt: '2024-01-10' },
   { id: 'cust-2', name: 'Amit Verma', phone: '+91 98334 56789', address: 'Lokhandwala Complex', balance: 3100, lastTransactionDate: '2024-06-16', status: 'due', createdAt: '2024-02-14' },
   { id: 'cust-3', name: 'Sunita Patel', phone: '+91 97690 98765', address: 'Powai Vihar', balance: 2380, lastTransactionDate: '2024-06-15', status: 'due', createdAt: '2024-03-01' },
@@ -85,7 +85,10 @@ let customers = [
   { id: 'cust-6', name: 'Ravi Sharma', phone: '+91 98222 33445', address: 'Malad East', balance: 1400, lastTransactionDate: '2024-06-14', status: 'due', createdAt: '2024-05-12' },
 ];
 
-// Clean State Datasets (starts empty)
+// Clean State Datasets (starts empty with NO sample entries)
+let cleanCustomers: any[] = [];
+let cleanTransactions: any[] = [];
+let cleanInvoices: any[] = [];
 let cleanProducts: any[] = [];
 let cleanStockMovements: any[] = [];
 
@@ -98,6 +101,21 @@ let populatedStockMovements: any[] = [
 
 let currentServerDisplayState: 'clean' | 'populated' = 'populated';
 
+function getCustomers(state?: string): any[] {
+  const s = state || currentServerDisplayState;
+  return s === 'clean' ? cleanCustomers : populatedCustomers;
+}
+
+function getTransactions(state?: string): any[] {
+  const s = state || currentServerDisplayState;
+  return s === 'clean' ? cleanTransactions : populatedTransactions;
+}
+
+function getInvoices(state?: string): any[] {
+  const s = state || currentServerDisplayState;
+  return s === 'clean' ? cleanInvoices : populatedInvoices;
+}
+
 function getProducts(state?: string): any[] {
   const s = state || currentServerDisplayState;
   return s === 'clean' ? cleanProducts : populatedProducts;
@@ -108,11 +126,12 @@ function getStockMovements(state?: string): any[] {
   return s === 'clean' ? cleanStockMovements : populatedStockMovements;
 }
 
-// Global alias for compatibility
+// Global active pointers for compatibility
+let customers = populatedCustomers;
 let products = populatedProducts;
 let stockMovements = populatedStockMovements;
 
-let invoices: any[] = [
+let populatedInvoices: any[] = [
   {
     id: 'inv-1001',
     invoiceNumber: '#INV-1001',
@@ -159,12 +178,16 @@ let invoices: any[] = [
   },
 ];
 
-let transactions: any[] = [
+let invoices = populatedInvoices;
+
+let populatedTransactions: any[] = [
   { id: 'tx-1', date: '2024-06-18 10:15', type: 'in', category: 'Sale', description: 'Cash sale (Stationery)', partyName: 'Walk-In Customer', paymentMode: 'Cash', amount: 500 },
   { id: 'tx-2', date: '2024-06-18 09:40', type: 'in', category: 'Sale', description: 'Paint & Roller invoice', partyName: 'Rahul Sharma', paymentMode: 'UPI', amount: 4685 },
   { id: 'tx-3', date: '2024-06-18 08:30', type: 'out', category: 'Expense', description: 'Tea and breakfast for shop assistants', partyName: 'Sharma Tea Stall', paymentMode: 'Cash', amount: 140 },
   { id: 'tx-4', date: '2024-06-17 18:20', type: 'in', category: 'Customer Payment', description: 'Khata due settlement received', partyName: 'Sunita Patel', paymentMode: 'UPI', amount: 2500 },
 ];
+
+let transactions = populatedTransactions;
 
 let reminders = [
   { id: 'rem-1', customerName: 'Rahul Sharma', amount: 2450, dueDate: '2024-06-20', message: 'Payment reminder for paints order', status: 'pending', createdAt: '2024-06-17' },
@@ -174,7 +197,8 @@ let reminders = [
 
 // Customers
 app.get('/api/customers', (req, res) => {
-  res.json({ customers });
+  const state = (req.query.state as string) || (req.query.displayState as string) || currentServerDisplayState;
+  res.json({ customers: getCustomers(state), state });
 });
 
 app.get('/api/customers/search', (req, res) => {
@@ -220,7 +244,8 @@ app.put('/api/customers/:id', (req, res) => {
 
 // Transactions
 app.get('/api/transactions', (req, res) => {
-  res.json({ transactions });
+  const state = (req.query.state as string) || (req.query.displayState as string) || currentServerDisplayState;
+  res.json({ transactions: getTransactions(state), state });
 });
 
 app.post('/api/transactions', (req, res) => {
@@ -340,6 +365,9 @@ app.post('/api/display-state', (req, res) => {
     currentServerDisplayState = state;
     products = getProducts();
     stockMovements = getStockMovements();
+    customers = getCustomers();
+    transactions = getTransactions();
+    invoices = getInvoices();
   }
   res.json({ state: currentServerDisplayState });
 });
@@ -450,7 +478,8 @@ app.post('/api/stock/adjust', (req, res) => {
 
 // Invoices
 app.get('/api/invoices', (req, res) => {
-  res.json({ invoices });
+  const state = (req.query.state as string) || (req.query.displayState as string) || currentServerDisplayState;
+  res.json({ invoices: getInvoices(state), state });
 });
 
 // ==========================================

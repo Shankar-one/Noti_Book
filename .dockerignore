@@ -4,6 +4,7 @@ build
 .git
 .gitignore
 .env*
+!.env.example
 .env.local
 .env.development
 .env.production

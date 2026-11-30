@@ -9,6 +9,9 @@ export interface ParsedCommandResult {
     items?: Array<{ name: string; qty: number; price: number; productId?: string; availableStock?: number }>;
     targetProductName?: string;
     newQty?: number;
+    deltaQty?: number;
+    removeQty?: number;
+    removeAll?: boolean;
     discountPercent?: number;
     taxPercent?: number;
     paymentMode?: 'Cash' | 'UPI' | 'Credit' | 'Bank Transfer';

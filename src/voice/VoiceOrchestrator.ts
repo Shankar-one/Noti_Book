@@ -662,7 +662,7 @@ export class VoiceOrchestrator {
 
     const tryArm = async (attempts = 0) => {
       if (this.isExplicitlyStopped) return;
-      if (this.isAssistantSpeaking || this.currentState === 'SPEAKING' || this.currentState === 'RECORDING') {
+      if (this.isAssistantSpeaking || this.currentState === 'SPEAKING' || this.currentState === 'LISTENING') {
         if (attempts < 30) {
           setTimeout(() => tryArm(attempts + 1), 300);
         }

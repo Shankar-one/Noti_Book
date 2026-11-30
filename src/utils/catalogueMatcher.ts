@@ -8,8 +8,9 @@ export interface MatchedCatalogueItem {
 }
 
 export interface ParseBillingIntentResult {
-  action: 'ADD_ITEMS' | 'UPDATE_QTY' | 'REMOVE_ITEM' | 'CLEAR_BILL' | 'NONE';
+  action: 'ADD_ITEMS' | 'UPDATE_QTY' | 'REMOVE_ITEM' | 'CLEAR_BILL' | 'OPEN_BILLING' | 'CLARIFY' | 'NONE';
   items?: MatchedCatalogueItem[];
+  unmatchedItems?: string[];
   customerName?: string;
   targetProduct?: Product;
   targetProductName?: string;
@@ -17,6 +18,7 @@ export interface ParseBillingIntentResult {
   deltaQty?: number;
   removeQty?: number;
   removeAll?: boolean;
+  clarificationMessage?: string;
   rawText: string;
 }
 
@@ -36,9 +38,16 @@ export const NUMBER_MAP: Record<string, number> = {
   'ten': 10,
   'eleven': 11,
   'twelve': 12,
+  'thirteen': 13,
+  'fourteen': 14,
   'fifteen': 15,
+  'sixteen': 16,
+  'seventeen': 17,
+  'eighteen': 18,
+  'nineteen': 19,
   'twenty': 20,
   'twenty five': 25,
+  'twenty-five': 25,
   'thirty': 30,
   'forty': 40,
   'fifty': 50,
@@ -84,6 +93,9 @@ export const NUMBER_MAP: Record<string, number> = {
   'darjan': 12,
 };
 
+const ALL_NUMBERS_REGEX_PART =
+  'one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|hundred|dozen|ek|do|teen|tin|chaar|char|paanch|panch|chhah|chhe|che|saat|sat|aath|ath|nau|das|gyarah|barah|terah|chaudah|pandrah|solah|satrah|atharah|unnis|bees|pachis|tis|chalis|pachas|pachaas|sau|darjan';
+
 // Common plural suffixes to strip for canonical stemming
 const STEM_RULES: Array<[RegExp, string]> = [
   [/ies$/i, 'y'],       // copies -> copy
@@ -92,7 +104,17 @@ const STEM_RULES: Array<[RegExp, string]> = [
   [/watches$/i, 'watch'],
   [/brushes$/i, 'brush'],
   [/glasses$/i, 'glass'],
-  [/s$/i, ''],          // notebooks -> notebook, pens -> pen, papers -> paper, books -> book
+  [/pencils$/i, 'pencil'],
+  [/pens$/i, 'pen'],
+  [/notebooks$/i, 'notebook'],
+  [/biscuits$/i, 'biscuit'],
+  [/books$/i, 'book'],
+  [/rulers$/i, 'ruler'],
+  [/erasers$/i, 'eraser'],
+  [/sharpeners$/i, 'sharpener'],
+  [/markers$/i, 'marker'],
+  [/papers$/i, 'paper'],
+  [/s$/i, ''],          // generic plural s
 ];
 
 export function stemWord(word: string): string {
@@ -114,8 +136,57 @@ const FILLER_TOKENS = new Set([
   'piece', 'pieces', 'pcs', 'pc', 'packet', 'packets', 'pkt', 'box', 'boxes',
   'dibba', 'dibbe', 'nag', 'item', 'items', 'aur', 'and', 'also', 'bhi', 'tatha',
   'wala', 'wali', 'wale', 'bhai', 'ji', 'sir', 'sell', 'bech', 'becho', 'becha',
-  'le', 'lo', 'lena', 'dena', 'hai', 'hain', 'ho', 'tha', 'the', 'quantity', 'qty'
+  'le', 'lo', 'lena', 'dena', 'hai', 'hain', 'ho', 'tha', 'the', 'quantity', 'qty',
+  'okay', 'ok', 'yes', 'thank', 'you', 'thanks', 'hmm', 'hello', 'hi'
 ]);
+
+/**
+ * Conversational filler and confirmation phrases to ignore completely
+ */
+export const FILLER_PHRASES = new Set([
+  'okay', 'ok', 'okey', 'k', 'okays',
+  'yes', 'yeah', 'yep', 'ha', 'haan', 'sahi',
+  'please', 'kripya', 'kripya karke',
+  'thank you', 'thanks', 'dhanyawad', 'shukriya',
+  'hmm', 'hmmm', 'umm', 'um', 'aha',
+  'hello', 'hi', 'hey', 'namaste', 'namaskar',
+  'alright', 'all right', 'fine', 'sure', 'theek hai', 'thik hai', 'achha', 'accha',
+  'now', 'then', 'so', 'well', 'got it',
+  'you must tell', 'tell me',
+  'at collection', 'collection', 'at counter', 'counter',
+]);
+
+/**
+ * Command intent phrases that describe user intentions and must NEVER be treated as product names
+ */
+export const COMMAND_INTENT_PATTERNS = [
+  /^(?:i\s+(?:want\s+to\s+)?|please\s+|can\s+you\s+|jarvis\s+|hey\s+jarvis\s+|so\s+)?(?:create|make|prepare|generate|start|open)\s+(?:a|an|the|new\s+)?(?:bill|invoice|billing)(?:\s+(?:at\s+collection|collection|at\s+counter|counter|screen|tab|page))?/i,
+  /^(?:i\s+)?(?:create|make|prepare|generate|start|open)\s+a?\s*(?:new\s*)?(?:bill|invoice)(?:\s+(?:at\s+collection|collection|at\s+counter|counter|for))?/i,
+  // "I create a bill at collection" — first-person with "at collection" suffix
+  /^i\s+(?:create|make|want\s+to\s+create|want\s+to\s+make)\s+(?:a|an|the|new\s+)?(?:bill|invoice|billing)(?:\s+at\s+\w+)?/i,
+  /^(?:add\s+these\s+items|add\s+items|add\s+following|items\s+are|where\s+the\s+bill\s+contains|the\s+bill\s+contains|bill\s+contains|contains)/i,
+  /^(?:bill\s+banao|naya\s+bill\s+banao|billing\s+kholo|bill\s+kholo|parchi\s+banao|bill\s+mein\s+add\s+karo|bill\s+me\s+daalo)/i,
+  /^(?:collection|at\s+collection|counter|at\s+counter)$/i,
+];
+
+/**
+ * Checks if a trimmed phrase is purely a filler or command phrase
+ */
+export function isFillerOrCommandPhrase(text: string): boolean {
+  const norm = text.toLowerCase().replace(/^[.,;:!?\s]+|[.,;:!?\s]+$/g, '').trim();
+  if (!norm) return true;
+  if (FILLER_PHRASES.has(norm)) return true;
+  for (const pat of COMMAND_INTENT_PATTERNS) {
+    if (pat.test(norm)) return true;
+  }
+  if (
+    /^(?:i\s+)?(?:create|make|prepare|generate|start|open)\s+(?:a|an|the\s+)?(?:new\s+)?(?:bill|invoice|billing)/i.test(norm) ||
+    /^(?:collection|at\s+collection|counter|at\s+counter)/i.test(norm)
+  ) {
+    return true;
+  }
+  return false;
+}
 
 /**
  * Normalizes text and tokenizes into significant stems
@@ -140,8 +211,9 @@ export function matchProductInCatalogue(
   if (!query || catalog.length === 0) return null;
 
   const rawQuery = query.toLowerCase().replace(/[.,!?]+$/, '').trim();
-  const queryTokens = extractSignificantTokens(rawQuery);
+  if (isFillerOrCommandPhrase(rawQuery)) return null;
 
+  const queryTokens = extractSignificantTokens(rawQuery);
   if (queryTokens.length === 0 && !rawQuery) return null;
 
   let bestMatch: Product | null = null;
@@ -159,7 +231,7 @@ export function matchProductInCatalogue(
       return { product: prod, confidence: 1.0 };
     }
 
-    // 2. Exact stem match (e.g. "biscuits" -> "biscuit")
+    // 2. Exact stem match (e.g. "biscuits" -> "biscuit", "pencils" -> "pencil")
     if (stemWord(prodNameLower) === stemWord(rawQuery)) {
       return { product: prod, confidence: 0.98 };
     }
@@ -192,14 +264,13 @@ export function matchProductInCatalogue(
           continue;
         }
 
-        // Stem match (e.g. "pens" -> "pen", "notebooks" -> "notebook")
+        // Stem match (e.g. "pens" -> "pen", "notebooks" -> "notebook", "pencils" -> "pencil")
         if (prodTokens.some(pt => stemWord(pt) === stemWord(qToken))) {
           matchedTokenCount += 1.0;
           continue;
         }
 
         // Strict prefix match: ONLY when both tokens are at least 4 chars long
-        // Never allow arbitrary substring containment (which causes "sharpener" to match "pen" or "marker" to match "m-seal")
         if (prodTokens.some(pt => {
           if (pt.length < 4 || qToken.length < 4) return false;
           return pt.startsWith(qToken) || qToken.startsWith(pt);
@@ -215,8 +286,7 @@ export function matchProductInCatalogue(
       }
 
       const coverage = matchedTokenCount / queryTokens.length;
-      // Require at least 60% coverage, and for single-token queries require high match
-      if (coverage >= 0.6 && (queryTokens.length > 1 || matchedTokenCount >= 0.8)) {
+      if (coverage >= 0.5 && (queryTokens.length > 1 || matchedTokenCount >= 0.8)) {
         const score = 0.65 + (coverage * 0.30);
         if (score > highestScore) {
           highestScore = score;
@@ -244,33 +314,43 @@ export function matchProductInCatalogue(
 
 /**
  * Parses numbers and quantity indicators anywhere in the clause
+ * Supports leading numbers ("ten Apsara pencils") and trailing numbers ("Apsara pencils ten")
  */
 export function parseQuantity(segment: string): { qty: number; remainingText: string } {
   let text = segment.replace(/[.,!?]+$/, '').trim();
 
-  // Pattern 1: Leading digits or words (e.g. "two notebooks", "2 notebooks", "five A4 papers")
-  const leadingPrefixMatch = text.match(/^(?:i\s+want\s+|give\s+me\s+|mujhe\s+|humko\s+|please\s+)?(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|ek|do|teen|tin|chaar|char|paanch|panch|chhe|che|saat|sat|aath|ath|nau|das|bees|darjan|dozen)\s+(.*)/i);
-  if (leadingPrefixMatch) {
-    const rawVal = leadingPrefixMatch[1].toLowerCase();
+  // Pattern 1: Leading quantity (e.g. "two notebooks", "2 notebooks", "for two notebooks", "five A4 papers")
+  const leadingRegex = new RegExp(
+    `^(?:for\\s+|with\\s+|of\\s+|i\\s+want\\s+|give\\s+me\\s+|mujhe\\s+|humko\\s+|please\\s+)?(\\d+|${ALL_NUMBERS_REGEX_PART})\\s+(?:pieces?\\s+of|pcs?\\s+of|packets?\\s+of|boxes\\s+of|can\\s+of|bag\\s+of|dibba\\s+of|of\\s+)?(.*)`,
+    'i'
+  );
+  const leadingMatch = text.match(leadingRegex);
+  if (leadingMatch) {
+    const rawVal = leadingMatch[1].toLowerCase();
     const qty = NUMBER_MAP[rawVal] || parseInt(rawVal, 10);
     if (!isNaN(qty) && qty > 0) {
       return {
         qty,
-        remainingText: leadingPrefixMatch[2].trim(),
+        remainingText: leadingMatch[2].trim(),
       };
     }
   }
 
-  // Pattern 2: Middle or trailing quantity (e.g. "notebook ke do pieces", "notebooks 2 pcs", "blue pen teen chahiye")
-  const midMatch = text.match(
-    /(?:ke\s+|ka\s+|ki\s+)?(\d+|one|two|three|four|five|six|seven|eight|nine|ten|ek|do|teen|tin|chaar|char|paanch|panch|chhe|che|saat|sat|aath|ath|nau|das)\s*(?:pieces?|pcs?|nag|packet|packets|taad|can|bag|boxes|box)?(?:\s+(?:chahiye|add\s+karo|daal\s+do|becho|becha))?$/i
+  // Pattern 2: Trailing quantity (e.g. "Apsara pencils ten", "biscuits five", "pencils 10", "notebook do")
+  const trailingRegex = new RegExp(
+    `(.*?)\\s+(?:ke\\s+|ka\\s+|ki\\s+|me\\s+se\\s+|se\\s+)?(\\d+|${ALL_NUMBERS_REGEX_PART})\\s*(?:pieces?|pcs?|nag|packet|packets|taad|can|bag|boxes|box)?(?:\\s+(?:chahiye|add\\s+karo|daal\\s+do|becho|becha))?$`,
+    'i'
   );
-  if (midMatch) {
-    const rawVal = midMatch[1].toLowerCase();
+  const trailingMatch = text.match(trailingRegex);
+  if (trailingMatch) {
+    const prefixText = trailingMatch[1].trim();
+    const rawVal = trailingMatch[2].toLowerCase();
     const qty = NUMBER_MAP[rawVal] || parseInt(rawVal, 10);
-    if (!isNaN(qty) && qty > 0) {
-      const remaining = text.substring(0, midMatch.index).trim();
-      return { qty, remainingText: remaining };
+    if (!isNaN(qty) && qty > 0 && prefixText.length > 0) {
+      return {
+        qty,
+        remainingText: prefixText,
+      };
     }
   }
 
@@ -283,14 +363,28 @@ export function parseQuantity(segment: string): { qty: number; remainingText: st
 export function extractCustomerFromBillingUtterance(text: string): { customerName?: string; remainingText: string } {
   let clean = text.trim();
 
-  // Pattern 1: Hindi/Hinglish: "Rahul Sharma ke liye bill banao. Do notebooks..." or "Rahul Sharma ka bill banao..."
+  // Helper: check if a potential name fragment is actually product/quantity words
+  const isInvalidCustomerName = (name: string): boolean => {
+    const lower = name.toLowerCase().trim();
+    if (!lower || lower.length < 2) return true;
+    if (['me', 'us', 'him', 'her', 'them', 'customer', 'this', 'that', 'shop', 'store', 'collection', 'counter', 'these items', 'items'].includes(lower)) return true;
+    // If it contains quantity numbers (e.g. "two", "three", "2", "5"), it is an item phrase, NOT a customer name!
+    const tokens = lower.split(/\s+/);
+    if (tokens.some(t => NUMBER_MAP[t] !== undefined || /^\d+$/.test(t))) return true;
+    // If it contains common product keywords, it is NOT a customer name!
+    const productWords = ['notebook', 'notebooks', 'pen', 'pens', 'pencil', 'pencils', 'biscuit', 'biscuits', 'paper', 'papers', 'paint', 'emulsion', 'roller', 'fevicol', 'tape'];
+    if (tokens.some(t => productWords.includes(stemWord(t)))) return true;
+    return false;
+  };
+
+  // Pattern 1: Hindi/Hinglish: "Rahul Sharma ke liye bill banao..."
   const hindiMatch = clean.match(
     /^([a-zA-Z\s]+?)\s+(?:ke\s+liye\s+bill\s+banao|ke\s+liye\s+bill\s+bana\s+do|ke\s+liye\s+bill\s+create\s+karo|ka\s+bill\s+banao|ka\s+bill\s+bana\s+do|ke\s+liye\s+bill|ka\s+bill|ke\s+naam\s+pe\s+bill)(?:[:,\.\s]+(.*))?$/i
   );
   if (hindiMatch) {
     const rawName = hindiMatch[1].trim();
     const rem = (hindiMatch[2] || '').trim();
-    if (rawName && !['mujhe', 'humko', 'dukan', 'shop', 'store'].includes(rawName.toLowerCase())) {
+    if (!isInvalidCustomerName(rawName)) {
       return {
         customerName: rawName.replace(/^(?:mr\.?|mrs\.?|ms\.?|shri|shree)\s+/i, '').trim(),
         remainingText: rem || clean,
@@ -298,14 +392,16 @@ export function extractCustomerFromBillingUtterance(text: string): { customerNam
     }
   }
 
-  // Pattern 2: English: "Create bill for Rahul Sharma: ...", "Bill for Rahul Sharma: ...", "For Rahul Sharma add ..."
+  // Pattern 2: English: "Create bill for Rahul Sharma: ..." or "I want to create a bill for Rahul Sharma..."
   const englishMatch = clean.match(
-    /^(?:please\s+)?(?:create\s+a?\s*bill\s+for|make\s+a?\s*bill\s+for|bill\s+for|bill\s+to|for)\s+([a-zA-Z\s]+?)(?:'s|\s+with|\s*[:,\.]|\s+and|\s+add|\s+paanch|\s+do|\s+teen|\s+two|\s+three|\s+one|\s+five|$)(.*)/i
+    /^(?:i\s+(?:want|need)\s+to\s+|can\s+you\s+|please\s+)?(?:create\s+a?\s*(?:new\s*)?bill\s+for|make\s+a?\s*(?:new\s*)?bill\s+for|generate\s+a?\s*(?:new\s*)?(?:bill|invoice)\s+for|prepare\s+a?\s*(?:new\s*)?bill\s+for|bill\s+for|bill\s+to)\s+([a-zA-Z\s]+?)(?:'s|\s+with|\s*[:,\.]|\s+and|\s+add|\s+paanch|\s+do|\s+teen|\s+two|\s+three|\s+one|\s+five|$)(.*)/i
+  ) || clean.match(
+    /\b(?:bill|invoice)\s+for\s+([a-zA-Z\s]+?)(?:'s|\s+with|\s*[:,\.]|\s+and|\s+add|\s+paanch|\s+do|\s+teen|\s+two|\s+three|\s+one|\s+five|$)(.*)/i
   );
   if (englishMatch) {
     const rawName = englishMatch[1].trim();
     const rem = (englishMatch[2] || '').trim();
-    if (rawName && !['me', 'us', 'him', 'her', 'them', 'customer', 'this'].includes(rawName.toLowerCase())) {
+    if (!isInvalidCustomerName(rawName)) {
       return {
         customerName: rawName.replace(/^(?:mr\.?|mrs\.?|ms\.?)\s+/i, '').trim(),
         remainingText: rem || clean,
@@ -316,48 +412,69 @@ export function extractCustomerFromBillingUtterance(text: string): { customerNam
   return { remainingText: clean };
 }
 
-export const COMMAND_STRIP_REGEX = /^(?:please\s+|can\s+you\s+|jarvis\s+|hey\s+jarvis\s+|so\s+|you\s+must\s+tell\s+|thank\s+you\s+)*(?:create\s+a?\s*(?:new\s*)?bill(?:\s+for\s+[a-zA-Z\s]+?)?|make\s+a?\s*(?:new\s*)?bill(?:\s+for\s+[a-zA-Z\s]+?)?|start\s+a?\s*(?:new\s*)?bill|open\s+billing(?:\s+screen|\s+tab)?|open\s+bill|naya\s+bill\s+banao|bill\s+banao|billing\s+kholo)\s*(?:and|aur|\&|,)?\s*/i;
+/**
+ * Cleans individual segment by stripping conversational fillers and leading/trailing punctuation/verbs
+ */
+export function cleanItemSegment(segment: string): string {
+  let s = segment.replace(/^[.,;:!?\s]+|[.,;:!?\s]+$/g, '').trim();
 
-export const IGNORE_SEGMENT_REGEX = /^(?:create\s+a?\s*(?:new\s*)?bill|open\s+billing|start\s+a?\s*(?:new\s*)?bill|make\s+a?\s*(?:new\s*)?bill|bill\s+banao|billing\s+kholo|please|thank\s+you|so|you\s+must\s+tell|add|sell|becho|becha|daal\s+do|daalo|put|enter|insert)$/i;
+  // Strip leading conversational fillers ("okay", "ok", "please", "aur", "and", "also", "so", "then")
+  s = s.replace(/^(?:okay|ok|please|kripya|aur|and|also|so|then|now|well|hello|hi|hey|hmm)\s+/i, '').trim();
+
+  // Strip trailing conversational fillers ("okay", "ok", "please", "thank you", "thanks")
+  s = s.replace(/\s+(?:okay|ok|please|thank\s+you|thanks|dhanyawad|shukriya)$/i, '').trim();
+
+  // Strip command verbs and prepositions
+  s = s.replace(/^(?:please\s+)?(?:add\s+these\s+items|add\s+items|add|sell|becho|becha|daal\s+do|daalo|put|enter|insert|for|with|where\s+the\s+bill\s+contains|contains)\s+/i, '').trim();
+
+  return s;
+}
 
 /**
- * Extracts multiple items from a compound sentence
+ * Extracts multiple items from a compound sentence without inventing fake products
  */
 export function extractMultiItems(
   command: string,
   catalog: Product[]
-): MatchedCatalogueItem[] {
-  let clean = command
-    .replace(/[.,!?]+$/, '')
-    .trim();
+): { matchedItems: MatchedCatalogueItem[]; unmatchedItems: string[] } {
+  let clean = command.replace(/[.,!?]+$/, '').trim();
 
-  // Strip leading command prefixes (e.g. "Create a bill and", "Please", "Start a new bill and")
-  clean = clean.replace(COMMAND_STRIP_REGEX, '').trim();
-  clean = clean.replace(/^(?:please\s+)?(?:add|sell|becho|becha|daal\s+do|daalo|put|enter|insert)\s+/i, '').trim();
+  // A spoken request often opens with the task itself before the actual item
+  // list: “I want to create a bill. Add five biscuits…”. Remove that lead-in
+  // before splitting so it can never be treated as an unmatched product.
+  clean = clean.replace(
+    /^(?:(?:jarvis|hey\s+jarvis)[,\s]+)?(?:(?:i\s+want\s+to|i\s+would\s+like\s+to|please|can\s+you)\s+)?(?:create|make|prepare|generate|start|open)\s+(?:a\s+|an\s+|the\s+)?(?:new\s+)?(?:bill|invoice|billing)(?:\s+(?:for|with|of|at\s+collection|collection|at\s+counter|counter))?\s*(?:[,:;.]\s*)?/i,
+    ''
+  ).trim();
 
-  // Split on punctuation and conjunctions
+  // Strip known full command prefix if present at start
+  for (const pat of COMMAND_INTENT_PATTERNS) {
+    clean = clean.replace(pat, '').trim();
+  }
+
+  // Split on punctuation, commas, semicolons, and natural speech conjunctions
   const rawSegments = clean.split(/(?:[.,;]|\s+and\s+|\s+aur\s+|\s*\+\s*|\s+tatha\s+|\s+sath\s+me\s+)/i);
   const matchedItems: MatchedCatalogueItem[] = [];
+  const unmatchedItems: string[] = [];
 
-  for (const seg of rawSegments) {
-    // Strip any leading verb ("add", "sell", "aur add", etc.) from each segment
-    const trimmedSeg = seg
-      .trim()
-      .replace(/^(?:please\s+)?(?:aur\s+)?(?:add|sell|becho|becha|daal\s+do|daalo|put|enter|insert)\s+/i, '')
-      .trim();
-    if (!trimmedSeg || IGNORE_SEGMENT_REGEX.test(trimmedSeg)) continue;
+  for (const rawSeg of rawSegments) {
+    const cleanedSeg = cleanItemSegment(rawSeg);
+    if (!cleanedSeg || isFillerOrCommandPhrase(cleanedSeg)) {
+      continue;
+    }
 
-    const { qty, remainingText } = parseQuantity(trimmedSeg);
-
-    const cleanedItemName = remainingText
+    const { qty, remainingText } = parseQuantity(cleanedSeg);
+    const cleanedItemName = cleanItemSegment(remainingText)
       .replace(/^(?:i\s+want\s+|give\s+me\s+|mujhe\s+|humko\s+|of\s+|pieces?\s+of|pcs?\s+of|packets?\s+of)\s+/i, '')
       .replace(/\s+(?:chahiye|add\s+karo|daal\s+do|becho|becha|add|pieces?|pcs?|nag)$/i, '')
       .trim();
 
-    if (!cleanedItemName || IGNORE_SEGMENT_REGEX.test(cleanedItemName)) continue;
+    if (!cleanedItemName || isFillerOrCommandPhrase(cleanedItemName)) {
+      continue;
+    }
 
     const match = matchProductInCatalogue(cleanedItemName, catalog);
-    if (match) {
+    if (match && match.confidence >= 0.65) {
       matchedItems.push({
         product: match.product,
         requestedQty: qty,
@@ -365,30 +482,12 @@ export function extractMultiItems(
         matchedName: match.product.name,
       });
     } else {
-      // Canonical singularization for custom product name if ends with plural s (e.g. erasers -> Eraser, rulers -> Ruler)
-      const singularName = stemWord(cleanedItemName);
-      const displayName = singularName.charAt(0).toUpperCase() + singularName.slice(1);
-
-      matchedItems.push({
-        product: {
-          id: `prod-custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          name: displayName,
-          category: 'General',
-          stockQty: 99,
-          lowStockThreshold: 10,
-          buyPrice: 0,
-          sellPrice: 100,
-          unit: 'pcs',
-          sku: `SKU-${Date.now().toString().slice(-4)}`,
-        },
-        requestedQty: qty,
-        confidence: 0.5,
-        matchedName: displayName,
-      });
+      // NEVER create a fake product! Record as unmatched for user clarification
+      unmatchedItems.push(cleanedItemName);
     }
   }
 
-  return matchedItems;
+  return { matchedItems, unmatchedItems };
 }
 
 /**
@@ -402,13 +501,27 @@ export function parseBillingVoiceIntent(
   const clean = text.replace(/[.,!?]+$/, '').trim();
   const lower = clean.toLowerCase();
 
+  // Check if utterance is purely a command to open or create a bill with no products mentioned
+  const isPureBillCreationCommand =
+    /^(?:i\s+(?:want\s+to\s+)?|please\s+|can\s+you\s+|jarvis\s+|hey\s+jarvis\s+)?(?:create|make|prepare|generate|start|open)\s+(?:a|an|the|new\s+)?(?:bill|invoice|billing)(?:\s+(?:screen|tab|page|at\s+collection|collection|at\s+counter|counter))?\s*(?:okay|ok|please|thanks|thank\s+you)?$/i.test(lower) ||
+    /^(?:(?:jarvis|hey\s+jarvis)[,\s]+)?(?:(?:i\s+want\s+to|i\s+would\s+like\s+to|please|can\s+you)\s+)?(?:create|make|prepare|generate|start|open)\s+(?:a\s+|an\s+|the\s+)?(?:new\s+)?(?:bill|invoice|billing)\s*$/i.test(lower) ||
+    /^(?:bill\s+banao|naya\s+bill\s+banao|billing\s+kholo|bill\s+kholo|parchi\s+banao)\s*(?:theek\s+hai|thik\s+hai|kripya)?$/i.test(lower);
+
+  if (isPureBillCreationCommand) {
+    return {
+      action: 'OPEN_BILLING',
+      clarificationMessage: 'Opening the billing screen. Which products would you like to add?',
+      rawText: text,
+    };
+  }
+
   // 0. Extract Customer Name if present
   const { customerName, remainingText } = extractCustomerFromBillingUtterance(clean);
   const itemSearchText = remainingText || clean;
   const itemSearchLower = itemSearchText.toLowerCase();
 
-  // 1. Remove Item from Bill (Handles quantity removal vs line removal)
-  // Pattern 1a: "Remove all [item]" or "Saare [item] hata do"
+  // 1. Remove Item from Bill
+  // Pattern 1a: "Remove all [item]"
   const removeAllMatch = itemSearchLower.match(
     /(?:remove\s+all|delete\s+all|clear\s+all|saare|saari|sab)\s+([a-zA-Z0-9\s\-]+?)(?:\s+(?:from\s+the\s+bill|from\s+bill|bill\s+se|hatao|hata\s+do|nikalo|nikal\s+do))?$/i
   );
@@ -425,9 +538,12 @@ export function parseBillingVoiceIntent(
     };
   }
 
-  // Pattern 1b: Leading quantity remove: "Remove 1 notebook", "Delete two pens from the bill", "Remove one notebook"
+  // Pattern 1b: Leading quantity remove: "Remove 1 notebook", "Delete two pens"
   const removeQtyMatch = itemSearchLower.match(
-    /(?:remove|delete|hatao|hata\s+do|nikalo|nikal\s+do|kam\s+karo)\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten|ek|do|teen|chaar|char|paanch|panch|chhe|saat|aath|nau|das)\s+([a-zA-Z0-9\s\-]+?)(?:\s+(?:from\s+the\s+bill|from\s+bill|bill\s+se))?$/i
+    new RegExp(
+      `(?:remove|delete|hatao|hata\\s+do|nikalo|nikal\\s+do|kam\\s+karo)\\s+(\\d+|${ALL_NUMBERS_REGEX_PART})\\s+([a-zA-Z0-9\\s\\-]+?)(?:\\s+(?:from\\s+the\\s+bill|from\\s+bill|bill\\s+se))?$`,
+      'i'
+    )
   );
   if (removeQtyMatch) {
     const rawVal = removeQtyMatch[1].toLowerCase();
@@ -445,27 +561,7 @@ export function parseBillingVoiceIntent(
     };
   }
 
-  // Pattern 1c: Trailing quantity remove: "Notebook se ek hata do", "Pens me se do hatao", "Notebooks 1 kam karo"
-  const removeTrailingQtyMatch = itemSearchLower.match(
-    /([a-zA-Z0-9\s\-]+?)\s+(?:me\s+se|se)?\s*(\d+|one|two|three|four|five|six|seven|eight|nine|ten|ek|do|teen|chaar|char|paanch|panch|chhe|saat|aath|nau|das)\s*(?:piece|pieces|pcs|nag)?\s*(?:hatao|hata\s+do|kam\s+karo|nikalo|nikal\s+do)$/i
-  );
-  if (removeTrailingQtyMatch) {
-    const targetQuery = removeTrailingQtyMatch[1].replace(/^(?:the|of)\s+/i, '').trim();
-    const rawVal = removeTrailingQtyMatch[2].toLowerCase();
-    const qty = NUMBER_MAP[rawVal] || parseInt(rawVal, 10) || 1;
-    const match = matchProductInCatalogue(targetQuery, catalog);
-    return {
-      action: 'REMOVE_ITEM',
-      customerName,
-      targetProduct: match?.product,
-      targetProductName: match ? match.product.name : targetQuery,
-      removeQty: qty,
-      removeAll: false,
-      rawText: text,
-    };
-  }
-
-  // Pattern 1d: Standard single item remove (removes the line if no quantity specified)
+  // Pattern 1c: Standard single item remove
   const removeMatch = itemSearchLower.match(
     /(?:remove|delete|hatao|hata\s+do|nikalo|nikal\s+do)\s+(?:the\s+)?([a-zA-Z0-9\s\-]+?)(?:\s+(?:from\s+the\s+bill|from\s+bill|bill\s+se))?$/i
   );
@@ -483,11 +579,11 @@ export function parseBillingVoiceIntent(
   }
 
   // 2. Quantity Adjustments (Relative Increase, Relative Decrease, Absolute Set)
-  // Pattern 2a: Relative INCREASE: "Increase pencil quantity by three", "Add 3 more pencils", "Pencil 3 aur add karo"
+  // Pattern 2a: Relative INCREASE: "Increase pencil quantity by three", "Add 3 more pencils"
   const incMatch =
-    itemSearchLower.match(/(?:increase|add)\s+([a-zA-Z0-9\s\-]+?)\s+(?:quantity|qty)?\s*(?:by|\+)\s*(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|ek|do|teen|tin|chaar|char|paanch|panch|chhe|che|saat|sat|aath|ath|nau|das|bees)/i) ||
-    itemSearchLower.match(/(?:add)\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|ek|do|teen|tin|chaar|char|paanch|panch|chhe|che|saat|sat|aath|ath|nau|das|bees)\s+more\s+([a-zA-Z0-9\s\-]+)/i) ||
-    itemSearchLower.match(/([a-zA-Z0-9\s\-]+?)\s+(?:quantity|qty)?\s*(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|ek|do|teen|tin|chaar|char|paanch|panch|chhe|che|saat|sat|aath|ath|nau|das|bees)\s*(?:aur|badha\s+do|badhao)/i);
+    itemSearchLower.match(new RegExp(`(?:increase|add)\\s+([a-zA-Z0-9\\s\\-]+?)\\s+(?:quantity|qty)?\\s*(?:by|\\+)\\s*(\\d+|${ALL_NUMBERS_REGEX_PART})`, 'i')) ||
+    itemSearchLower.match(new RegExp(`(?:add)\\s+(\\d+|${ALL_NUMBERS_REGEX_PART})\\s+more\\s+([a-zA-Z0-9\\s\\-]+)`, 'i')) ||
+    itemSearchLower.match(new RegExp(`([a-zA-Z0-9\\s\\-]+?)\\s+(?:quantity|qty)?\\s*(\\d+|${ALL_NUMBERS_REGEX_PART})\\s*(?:aur|badha\\s+do|badhao)`, 'i'));
 
   if (incMatch) {
     let targetQuery = incMatch[1].trim();
@@ -509,10 +605,10 @@ export function parseBillingVoiceIntent(
     };
   }
 
-  // Pattern 2b: Relative DECREASE: "Reduce blue pen quantity by two", "Decrease pencil by two", "Blue pen 2 kam karo"
+  // Pattern 2b: Relative DECREASE: "Reduce blue pen quantity by two", "Decrease pencil by two"
   const decMatch =
-    itemSearchLower.match(/(?:reduce|decrease|kam\s+karo|ghatao|ghata\s+do)\s+([a-zA-Z0-9\s\-]+?)\s+(?:quantity|qty)?\s*(?:by|\-)?\s*(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|ek|do|teen|tin|chaar|char|paanch|panch|chhe|che|saat|sat|aath|ath|nau|das|bees)/i) ||
-    itemSearchLower.match(/([a-zA-Z0-9\s\-]+?)\s+(?:quantity|qty)?\s*(?:se)?\s*(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|ek|do|teen|tin|chaar|char|paanch|panch|chhe|che|saat|sat|aath|ath|nau|das|bees)\s*(?:kam\s+karo|kam\s+kar\s+do|ghatao|ghata\s+do)/i);
+    itemSearchLower.match(new RegExp(`(?:reduce|decrease|kam\\s+karo|ghatao|ghata\\s+do)\\s+([a-zA-Z0-9\\s\\-]+?)\\s+(?:quantity|qty)?\\s*(?:by|\\-)?\\s*(\\d+|${ALL_NUMBERS_REGEX_PART})`, 'i')) ||
+    itemSearchLower.match(new RegExp(`([a-zA-Z0-9\\s\\-]+?)\\s+(?:quantity|qty)?\\s*(?:se)?\\s*(\\d+|${ALL_NUMBERS_REGEX_PART})\\s*(?:kam\\s+karo|kam\\s+kar\\s+do|ghatao|ghata\\s+do)`, 'i'));
 
   if (decMatch) {
     const targetQuery = decMatch[1].replace(/^(?:the|of)\s+/i, '').trim();
@@ -529,14 +625,12 @@ export function parseBillingVoiceIntent(
     };
   }
 
-  // Pattern 2c: Absolute SET: "Change notebook quantity to five", "Make biscuit quantity two", "Set pencil quantity to 4"
+  // Pattern 2c: Absolute SET: "Change notebook quantity to five", "Set pencil quantity to 4"
+  // IMPORTANT: `(?:quantity|qty)` is REQUIRED (not optional) in first pattern so that
+  // "make a bill for two notebooks" does NOT falsely match as a quantity adjustment.
   const adjustMatch =
-    itemSearchLower.match(
-      /(?:change|set|update|make)\s+([a-zA-Z0-9\s\-]+?)\s+(?:quantity|qty)?\s*(?:to|as|=|banao)?\s*(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|ek|do|teen|tin|chaar|char|paanch|panch|chhe|che|saat|sat|aath|ath|nau|das|bees)/i
-    ) ||
-    itemSearchLower.match(
-      /([a-zA-Z0-9\s\-]+?)\s+(?:ki\s+)?(?:quantity|qty)\s*(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|ek|do|teen|tin|chaar|char|paanch|panch|chhe|che|saat|sat|aath|ath|nau|das|bees)\s*(?:kar\s+do|karo|banao)/i
-    );
+    itemSearchLower.match(new RegExp(`(?:change|set|update|make)\\s+([a-zA-Z0-9\\s\\-]+?)\\s+(?:quantity|qty)\\s*(?:to|as|=|banao)?\\s*(\\d+|${ALL_NUMBERS_REGEX_PART})`, 'i')) ||
+    itemSearchLower.match(new RegExp(`([a-zA-Z0-9\\s\\-]+?)\\s+(?:ki\\s+)?(?:quantity|qty)\\s*(\\d+|${ALL_NUMBERS_REGEX_PART})\\s*(?:kar\\s+do|karo|banao)`, 'i'));
 
   if (adjustMatch) {
     const targetQuery = adjustMatch[1].replace(/^(?:the|of)\s+/i, '').trim();
@@ -564,32 +658,32 @@ export function parseBillingVoiceIntent(
   }
 
   // 4. Add Items to Bill
-  const isAddCommand =
-    Boolean(customerName) ||
-    lower.startsWith('add') ||
-    lower.startsWith('sell') ||
-    lower.startsWith('becho') ||
-    lower.startsWith('becha') ||
-    lower.includes('chahiye') ||
-    lower.includes('add karo') ||
-    lower.includes('daal do') ||
-    lower.startsWith('i want') ||
-    lower.startsWith('give me') ||
-    lower.includes('pieces add') ||
-    lower.includes('piece add') ||
-    COMMAND_STRIP_REGEX.test(clean) ||
-    lower.match(/\b(notebooks?|pens?|papers?|books?|biscuits?|emulsion|roller|putty|primer|fevicol|geometry|pencils?|erasers?|sharpeners?|rulers?|markers?)\b/i);
+  const { matchedItems, unmatchedItems } = extractMultiItems(itemSearchText, catalog);
 
-  if (isAddCommand) {
-    const items = extractMultiItems(itemSearchText, catalog);
-    if (items.length > 0) {
-      return {
-        action: 'ADD_ITEMS',
-        items,
-        customerName,
-        rawText: text,
-      };
-    }
+  if (matchedItems.length > 0) {
+    const note = unmatchedItems.length > 0
+      ? `Could not find "${unmatchedItems.join(', ')}" in catalogue.`
+      : undefined;
+
+    return {
+      action: 'ADD_ITEMS',
+      items: matchedItems,
+      unmatchedItems: unmatchedItems.length > 0 ? unmatchedItems : undefined,
+      customerName,
+      clarificationMessage: note,
+      rawText: text,
+    };
+  }
+
+  // If user spoke something intended as products but none matched the catalogue
+  if (unmatchedItems.length > 0) {
+    return {
+      action: 'CLARIFY',
+      unmatchedItems,
+      customerName,
+      clarificationMessage: `I could not find "${unmatchedItems.join(', ')}" in your catalogue. Please clarify which product you'd like to add.`,
+      rawText: text,
+    };
   }
 
   return {

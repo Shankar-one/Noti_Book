@@ -47,19 +47,16 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   isPopulatedState,
   onSendWhatsappReminder,
 }) => {
-  // Compute metrics based on active data state
-  const totalSales = isPopulatedState 
-    ? transactions.filter(t => t.type === 'in' && t.category === 'Sale').reduce((sum, t) => sum + t.amount, 0) || 18640
-    : 0;
+  // Compute metrics based on active data state — real data always displays regardless of displayMode
+  const realSales = transactions.filter(t => t.type === 'in' && t.category === 'Sale').reduce((sum, t) => sum + t.amount, 0);
+  const totalSales = realSales > 0 ? realSales : (isPopulatedState ? 18640 : 0);
 
-  const totalExpenses = isPopulatedState
-    ? transactions.filter(t => t.type === 'out').reduce((sum, t) => sum + t.amount, 0) || 7280
-    : 0;
+  const realExpenses = transactions.filter(t => t.type === 'out').reduce((sum, t) => sum + t.amount, 0);
+  const totalExpenses = realExpenses > 0 ? realExpenses : (isPopulatedState ? 7280 : 0);
 
   const dueCustomers = customers.filter(c => c.balance > 0);
-  const totalYouReceive = isPopulatedState
-    ? dueCustomers.reduce((sum, c) => sum + c.balance, 0) || 7930
-    : 0;
+  const realReceive = dueCustomers.reduce((sum, c) => sum + c.balance, 0);
+  const totalYouReceive = realReceive > 0 ? realReceive : (isPopulatedState && dueCustomers.length > 0 ? 7930 : 0);
 
   const totalYouGive = isPopulatedState ? 2160 : 0;
 
@@ -223,7 +220,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         </div>
 
         {/* Dues Status Box */}
-        {(!isPopulatedState || dueCustomers.length === 0) ? (
+        {dueCustomers.length === 0 ? (
           <div className="bg-white rounded-2xl p-8 border border-[#EFE9DF] text-center shadow-2xs">
             <div className="flex items-center justify-center w-12 h-12 mx-auto rounded-full bg-emerald-100 text-emerald-600 mb-3">
               <CheckCircle2 size={26} />
@@ -388,7 +385,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         </div>
 
         {/* Empty state or list */}
-        {(!isPopulatedState || transactions.length === 0) ? (
+        {transactions.length === 0 ? (
           <div className="bg-white rounded-2xl p-10 border border-[#EFE9DF] text-center shadow-2xs">
             <div className="flex items-center justify-center w-12 h-12 mx-auto rounded-xl bg-rose-50 text-rose-500 mb-3">
               <Receipt size={22} />

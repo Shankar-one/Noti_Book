@@ -63,6 +63,7 @@ export default function App() {
   const [user, setUser] = useState<User | null>(() => cachedAuth.user);
   const [authLoading, setAuthLoading] = useState<boolean>(false);
   const [authErrorMessage, setAuthErrorMessage] = useState<string | null>(null);
+  const isDemoSession = session?.user?.app_metadata?.provider === 'demo';
 
   // Clean any leftover /auth/callback URL path
   useEffect(() => {
@@ -231,6 +232,9 @@ export default function App() {
     localStorage.setItem('notibook_invoices', JSON.stringify(invoices));
   }, [invoices]);
 
+  // Billing workspace draft starts empty by default in BillingSubtab.
+  // Preserves saved invoices and transaction history across sessions.
+
   // Synchronize UI page and active customer into voice context manager
   useEffect(() => {
     const page = activeTab === 'book' ? activeBookSubtab : activeTab;
@@ -320,6 +324,7 @@ export default function App() {
     try {
       if (typeof sessionStorage !== 'undefined') {
         sessionStorage.removeItem('notibook_demo_auth');
+        sessionStorage.removeItem('notibook_demo_billing_workspace_initialized');
       }
       if (typeof localStorage !== 'undefined') {
         localStorage.removeItem('notibook_demo_auth');
@@ -348,7 +353,7 @@ export default function App() {
           fetchCustomers(),
           fetchTransactions(),
           fetchProducts(isPopulatedState ? 'populated' : 'clean'),
-          fetchInvoices(),
+          isDemoSession ? Promise.resolve([] as Invoice[]) : fetchInvoices(),
         ]);
         if (mounted) {
           if (apiCust && apiCust.length > 0) setCustomers(apiCust);
@@ -362,7 +367,7 @@ export default function App() {
     };
     void loadRealDatabase();
     return () => { mounted = false; };
-  }, []);
+  }, [isDemoSession, isPopulatedState]);
 
   // Wire VoiceSessionManager with React state & router
   useEffect(() => {
@@ -425,7 +430,7 @@ export default function App() {
         setActiveBookSubtab('billing');
       },
       onCustomerUpdated: (cust) => {
-        setIsPopulatedState(true);
+        // NOTE: Do NOT set isPopulatedState here — display mode is independent of data operations
         setCustomers((prev) => {
           const exists = prev.some((c) => c.id === cust.id || c.name.toLowerCase() === cust.name.toLowerCase());
           const updated = exists 
@@ -484,7 +489,7 @@ export default function App() {
         }
       },
       onTransactionAdded: (tx) => {
-        setIsPopulatedState(true);
+        // NOTE: Do NOT set isPopulatedState here — display mode is independent of data operations
         setTransactions((prev) => {
           const updated = [tx, ...prev.filter(t => t.id !== tx.id)];
           localStorage.setItem('notibook_transactions', JSON.stringify(updated));
@@ -553,14 +558,23 @@ export default function App() {
           });
         }
       },
-      onInvoiceCreated: (inv) => {
-        setIsPopulatedState(true);
+      onInvoiceCreated: (inv, source = 'client') => {
+        // NOTE: Do NOT set isPopulatedState here — display mode is independent of data operations
         setInvoices((prev) => {
           const updated = [inv, ...prev.filter(i => i.id !== inv.id)];
           localStorage.setItem('notibook_invoices', JSON.stringify(updated));
           return updated;
         });
         setViewingInvoice(inv);
+
+        if (source === 'server') {
+          // The server's CREATE_SALE pipeline already changed stock, balances,
+          // and transactions atomically. Refreshing keeps this UI authoritative
+          // without applying those side effects a second time.
+          setActiveTab('book');
+          setActiveBookSubtab('billing');
+          return;
+        }
 
         // Deduct product stock immediately
         setProducts((prev) => {
@@ -660,7 +674,7 @@ export default function App() {
             fetchCustomers(),
             fetchTransactions(),
             fetchProducts(),
-            fetchInvoices(),
+            isDemoSession ? Promise.resolve([] as Invoice[]) : fetchInvoices(),
           ]);
           if (apiCust) setCustomers(apiCust);
           if (apiTx) setTransactions(apiTx);
@@ -669,7 +683,7 @@ export default function App() {
         } catch {}
       },
     });
-  }, []);
+  }, [isDemoSession]);
 
   // Keep voice context in sync with UI screen and active customer
   useEffect(() => {
@@ -947,10 +961,10 @@ export default function App() {
     setProducts(prev => prev.filter(p => p.id !== id));
   };
 
-  // Import Sample Products
+  // Import Sample Products — switches to Populated so the user can see the sample data
   const handleImportSampleProducts = () => {
     setPopulatedProducts(sampleProducts);
-    setIsPopulatedState(true);
+    setIsPopulatedState(true); // intentional: importing sample products should show Populated view
   };
 
   // Finalize Invoice (Atomic connection: invoice + stock deduction + real payment transaction + customer khata)
@@ -1345,7 +1359,7 @@ export default function App() {
     amount: number, 
     note: string
   ) => {
-    setIsPopulatedState(true);
+    // NOTE: Do NOT set isPopulatedState here — display mode is independent of data operations
     const newCtx: CustomerTransaction = {
       id: `ctx-${Date.now()}`,
       customerId,

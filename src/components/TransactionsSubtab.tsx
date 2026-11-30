@@ -37,32 +37,21 @@ export const TransactionsSubtab: React.FC<TransactionsSubtabProps> = ({
   const [paymentFilter, setPaymentFilter] = useState<string>('all');
   const [deletingTxId, setDeletingTxId] = useState<string | null>(null);
 
-  const activeTransactions = isPopulatedState ? transactions : [];
+  // Display transactions independently of displayMode — Clean mode preserves and displays real transactions
+  const activeTransactions = transactions;
 
   // Metrics matching real database transactions
-  const moneyIn = isPopulatedState
-    ? activeTransactions.filter(t => t.type === 'in').reduce((sum, t) => sum + t.amount, 0)
-    : 0;
+  const moneyIn = activeTransactions.filter(t => t.type === 'in').reduce((sum, t) => sum + t.amount, 0);
 
-  const moneyOut = isPopulatedState
-    ? activeTransactions.filter(t => t.type === 'out').reduce((sum, t) => sum + t.amount, 0)
-    : 0;
+  const moneyOut = activeTransactions.filter(t => t.type === 'out').reduce((sum, t) => sum + t.amount, 0);
 
-  const totalEntries = isPopulatedState ? activeTransactions.length : 0;
+  const totalEntries = activeTransactions.length;
 
   // Real payment method breakdowns (Requirement 15)
-  const upiReceived = isPopulatedState
-    ? activeTransactions.filter(t => t.type === 'in' && t.paymentMode === 'UPI').reduce((s, t) => s + t.amount, 0)
-    : 0;
-  const cashReceived = isPopulatedState
-    ? activeTransactions.filter(t => t.type === 'in' && t.paymentMode === 'Cash').reduce((s, t) => s + t.amount, 0)
-    : 0;
-  const cardReceived = isPopulatedState
-    ? activeTransactions.filter(t => t.type === 'in' && t.paymentMode === 'Card').reduce((s, t) => s + t.amount, 0)
-    : 0;
-  const bankReceived = isPopulatedState
-    ? activeTransactions.filter(t => t.type === 'in' && (t.paymentMode === 'Bank' || t.paymentMode === 'Bank Transfer')).reduce((s, t) => s + t.amount, 0)
-    : 0;
+  const upiReceived = activeTransactions.filter(t => t.type === 'in' && t.paymentMode === 'UPI').reduce((s, t) => s + t.amount, 0);
+  const cashReceived = activeTransactions.filter(t => t.type === 'in' && t.paymentMode === 'Cash').reduce((s, t) => s + t.amount, 0);
+  const cardReceived = activeTransactions.filter(t => t.type === 'in' && t.paymentMode === 'Card').reduce((s, t) => s + t.amount, 0);
+  const bankReceived = activeTransactions.filter(t => t.type === 'in' && (t.paymentMode === 'Bank' || t.paymentMode === 'Bank Transfer')).reduce((s, t) => s + t.amount, 0);
 
   const filteredTransactions = activeTransactions.filter(tx => {
     const matchesSearch = 

@@ -49,6 +49,7 @@ export class VoiceOrchestrator {
   private currentLanguagePreference: PreferredLanguage = 'english';
   private currentVoiceLanguage: UserLanguage = 'english';
   private sarvamClient: SarvamStreamClient;
+  private sarvamUnavailableNoticeShown: boolean = false;
 
   constructor(actionCallbacks: ActionRouterCallbacks = {}, events: VoiceOrchestratorEvents = {}) {
     this.events = events;
@@ -84,6 +85,12 @@ export class VoiceOrchestrator {
       },
       onError: (err) => {
         console.warn('[VoiceOrchestrator] Sarvam streaming error:', err);
+        if (!this.sarvamUnavailableNoticeShown) {
+          this.sarvamUnavailableNoticeShown = true;
+          const message = 'Live Sarvam voice transcription is unavailable. You can continue with manual billing.';
+          this.events.onTranscript?.('assistant', message, 'english');
+          this.events.onJarvisSpokenText?.(message, 'english');
+        }
       },
     });
 
@@ -504,6 +511,7 @@ export class VoiceOrchestrator {
     this.hasDetectedUserVoiceInTurn = false;
     this.audioManager.resetRecordedAudio();
     this.sarvamClient.clear();
+    this.sarvamUnavailableNoticeShown = false;
     this.events.onInterimTranscript?.('');
     this.contextManager.clearPendingConfirmation();
     this.events.onPendingConfirmationChange?.(null);
@@ -547,7 +555,9 @@ export class VoiceOrchestrator {
     } catch (err: any) {
       console.warn('[VoiceOrchestrator] Microphone capture failed:', err);
       this.setState('ERROR');
-      const errorMsg = 'Microphone access is compulsory. Please allow microphone access to talk to Jarvis.';
+      const errorMsg = err?.message === 'Microphone access requires HTTPS on deployed websites.'
+        ? 'Microphone access requires HTTPS. Open the secure public website and try again.'
+        : 'Microphone access is compulsory. Please allow microphone access to talk to Jarvis.';
       this.events.onJarvisSpokenText?.(errorMsg, 'english');
       this.events.onTranscript?.('assistant', errorMsg, 'english');
       return;

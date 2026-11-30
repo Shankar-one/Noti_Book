@@ -86,7 +86,29 @@ NotiBook translates conversational voice directly into atomic ledger adjustments
 
 ---
 
-## 6. How to Run Using Docker
+## 6. Production deployment (voice billing)
+
+Voice billing is a full-stack feature: the browser captures microphone audio, this Express server proxies the realtime WebSocket to Sarvam AI, and the server sends the final transcript to Gemini for billing-intent extraction. Deploy the included Docker image to a platform that supports long-lived WebSockets and HTTPS (for example, a Docker service on Render, Railway, Fly.io, ECS, Cloud Run with WebSockets enabled, or your own reverse proxy).
+
+Do **not** deploy this repository as a Vercel static site for voice billing. The included Express server and `/api/voice/sarvam-ws` WebSocket bridge must run with the frontend on the same public origin. Static-only/serverless deployments will not provide that bridge.
+
+### Required hosting-platform secrets
+
+Configure these as server-side environment variables in the hosting dashboard. Do not prefix them with `VITE_`, do not commit them, and do not add them to browser storage:
+
+| Variable | Required for | Notes |
+|---|---|---|
+| `SARVAM_API_KEY` | Sarvam realtime STT, recorded-audio STT, and Sarvam TTS | Private server secret from Sarvam AI. |
+| `GEMINI_API_KEY` | Gemini billing-intent extraction and AI fallbacks | Private server secret from Google AI Studio. |
+| `NODE_ENV=production` | Production server | Required for static asset serving from `dist`. |
+| `PORT` | Hosting platform listener | Most platforms inject this; default is `3000`. |
+| `TRUST_PROXY=true` | HTTPS-terminating reverse proxies | Enable on managed hosts / load balancers. |
+| `VOICE_MAX_AUDIO_BYTES` | Optional audio request ceiling | Defaults to `10485760` (10 MiB). |
+| `CORS_ORIGINS` | Optional separate frontend origin | Comma-separated HTTPS origins. The recommended deployment is same-origin, so leave unset. |
+
+`VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` are optional Supabase browser configuration values. The Supabase anon/publishable key is not a private service-role key; never configure a Supabase service-role key in the frontend or in any `VITE_*` variable.
+
+### Deploy with Docker
 
 The repository includes a production-ready `Dockerfile` and `docker-compose.yml`.
 
@@ -96,13 +118,34 @@ The repository includes a production-ready `Dockerfile` and `docker-compose.yml`
    cd Noti_Book
    ```
 
-2. **Start the container:**
+2. **Set the required secrets in the host's secret manager** (or a local `.env` file that is never committed):
+
+   ```env
+   GEMINI_API_KEY=...
+   SARVAM_API_KEY=...
+   TRUST_PROXY=true
+   ```
+
+3. **Build and start the container:**
    ```bash
    docker compose up --build
    ```
 
-3. **Open the application:**
+4. **Configure the platform health check** to `GET /healthz`, attach a public HTTPS domain, and ensure WebSocket upgrades are enabled for `/api/voice/sarvam-ws`.
+
+5. **Open the application:**
    Navigate to [http://localhost:3000](http://localhost:3000) in your web browser.
+
+### Production acceptance test
+
+After deployment, test from the public `https://` URL (not localhost):
+
+1. Open the site in Chrome, Edge, Safari, or Firefox and allow the microphone.
+2. Start Jarvis and speak a real command, such as: “Create a bill for Rahul: two notebooks.”
+3. Confirm that a real transcript appears, the proposed bill is shown, and the confirmation step creates the expected invoice only after approval.
+4. Temporarily remove or disable `SARVAM_API_KEY` in a non-production environment and verify the UI says live Sarvam transcription is unavailable while the normal manual billing controls still work.
+
+Microphone capture requires HTTPS on a public website; `localhost` is the browser's development exception. The API and WebSocket use same-origin relative URLs, so do not split the frontend and backend across domains unless you also implement an authenticated API gateway that preserves WebSocket upgrades.
 
 ---
 
@@ -158,11 +201,17 @@ Edit `.env` with your API keys:
 PORT=3000
 NODE_ENV=development
 
-# Google Gemini API Key (Optional: for natural language planning)
+# Private backend-only Google Gemini API Key (billing-intent extraction)
 GEMINI_API_KEY=your_gemini_api_key_here
 
-# Sarvam AI API Key (Optional: for real-time speech recognition)
+# Private backend-only Sarvam AI API Key (real-time STT and TTS)
 SARVAM_API_KEY=your_sarvam_api_key_here
+
+# Required on managed HTTPS hosts that terminate TLS before Express
+TRUST_PROXY=true
+
+# Optional 10 MiB recorded-audio ceiling
+VOICE_MAX_AUDIO_BYTES=10485760
 
 # Supabase Database (Optional: for cloud persistence)
 VITE_SUPABASE_URL=https://your-project-id.supabase.co
@@ -188,7 +237,7 @@ Entering these credentials provides instant access to the full merchant workspac
 
 ## 10. Graceful Fallbacks & Offline Capability
 
-- **Missing Sarvam AI Key:** If `SARVAM_API_KEY` is not provided, the voice assistant gracefully notifies the user in the UI without crashing the application.
+- **Missing or unavailable Sarvam AI:** The UI clearly says live transcription is unavailable; manual billing remains available and no simulated transcript is generated.
 - **Missing Gemini API Key:** The system automatically falls back to deterministic rule-based semantic action planning and keyword parsing.
 - **Missing Supabase Configuration:** The application automatically utilizes its integrated in-memory / localStorage database engine with full offline functionality.
 - **Hardware Agnostic:** Responsive layout designed for counter tablets, POS monitors, laptops, and smartphones.

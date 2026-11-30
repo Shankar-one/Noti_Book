@@ -36,7 +36,8 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [filterTab, setFilterTab] = useState<'all' | 'due' | 'paid' | 'recent'>('all');
 
-  const activeCustomers = isPopulatedState ? customers : [];
+  // Display customers independently of displayMode — Clean mode preserves and displays real customer records
+  const activeCustomers = customers;
 
   // Filter calculations
   const filteredCustomers = activeCustomers.filter(customer => {

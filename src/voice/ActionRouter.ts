@@ -69,7 +69,7 @@ export interface ActionRouterCallbacks {
   onCustomerDeleted?: (customerId: string) => void;
   onTransactionAdded?: (tx: Transaction) => void;
   onTransactionDeleted?: (txId: string, updatedCustomer?: Customer) => void;
-  onInvoiceCreated?: (invoice: Invoice) => void;
+  onInvoiceCreated?: (invoice: Invoice, source?: 'server' | 'client') => void;
   onProductsUpdated?: (products: Product[]) => void;
   onAddToBill?: (items: Array<{ name: string; qty: number; price?: number; productId?: string; availableStock?: number }>, customerName?: string) => void;
   onUpdateBillItem?: (targetName: string, newQty?: number, deltaQty?: number) => void;
@@ -105,11 +105,19 @@ export class ActionRouter {
     this.callbacks.onTransactionDeleted?.(txId, updatedCustomer);
   }
 
+  public notifyInvoiceCreated(invoice: Invoice, source: 'server' | 'client' = 'client') {
+    this.callbacks.onInvoiceCreated?.(invoice, source);
+  }
+
   public notifyRefreshData() {
     this.callbacks.onRefreshData?.();
   }
 
   public notifyAddToBill(items: any[], customerName?: string) {
+    const actionId = `bill-act-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    if (typeof window !== 'undefined') {
+      (window as any).__notibook_pending_bill_action = { action: 'ADD_ITEMS', items, customerName, actionId };
+    }
     // Switch tab first (async React state update)
     this.callbacks.onAddToBill?.(items, customerName);
     if (typeof window !== 'undefined') {
@@ -118,7 +126,7 @@ export class ActionRouter {
       // yet (it's on a hidden tab) and the CustomEvent is lost.
       const fireEvent = () => {
         window.dispatchEvent(new CustomEvent('notibook:billing-action', {
-          detail: { action: 'ADD_ITEMS', items, customerName }
+          detail: { action: 'ADD_ITEMS', items, customerName, actionId }
         }));
       };
       // If BillingSubtab is already mounted (same tab), fire immediately.
@@ -127,7 +135,9 @@ export class ActionRouter {
       if (billingTabReady) {
         fireEvent();
       } else {
+        setTimeout(fireEvent, 100);
         setTimeout(fireEvent, 350);
+        setTimeout(fireEvent, 650);
       }
     }
   }
@@ -362,7 +372,7 @@ export class ActionRouter {
     });
 
     if (this.callbacks.onInvoiceCreated) {
-      this.callbacks.onInvoiceCreated(result.invoice);
+      this.notifyInvoiceCreated(result.invoice, 'client');
     }
     if (this.callbacks.onCustomerUpdated) {
       this.callbacks.onCustomerUpdated(result.customer);

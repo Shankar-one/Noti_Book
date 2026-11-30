@@ -66,28 +66,9 @@ export const BillingSubtab: React.FC<BillingSubtabProps> = ({
   const [selectedProductToAdd, setSelectedProductToAdd] = useState<string>('');
 
   // Draft Bill Items
-  const [billItems, setBillItems] = useState<BillItem[]>([
-    ...(isPopulatedState && products.length >= 2 ? [
-      { 
-        id: 'bi-1', 
-        name: products[0].name, 
-        qty: 3, 
-        price: products[0].sellPrice, 
-        total: 3 * products[0].sellPrice,
-        productId: products[0].id,
-        availableStock: products[0].stockQty,
-      },
-      { 
-        id: 'bi-2', 
-        name: products[1].name, 
-        qty: 2, 
-        price: products[1].sellPrice, 
-        total: 2 * products[1].sellPrice,
-        productId: products[1].id,
-        availableStock: products[1].stockQty,
-      }
-    ] : [])
-  ]);
+  // A bill is always a new draft. Pre-filling sample products made a fresh demo
+  // look like it already contained a sale and could accidentally be finalized.
+  const [billItems, setBillItems] = useState<BillItem[]>([]);
 
   // Calculations
   const subtotal = billItems.reduce((sum, item) => sum + item.total, 0);
@@ -112,8 +93,8 @@ export const BillingSubtab: React.FC<BillingSubtabProps> = ({
     }
   }, [paymentMode]);
 
-  // Invoice History list
-  const activeInvoices = isPopulatedState ? invoices : [];
+  // Invoice History list — preserved and displayed regardless of displayMode
+  const activeInvoices = invoices;
 
   // Match selected customer against customer database
   const matchedCustomer = customers.find(c => 
@@ -428,13 +409,33 @@ export const BillingSubtab: React.FC<BillingSubtabProps> = ({
     setTimeout(() => setCommandFeedback(null), 4000);
   };
 
+  // Track processed action IDs to prevent duplicate additions
+  const processedBillingActionIdsRef = useRef<Set<string>>(new Set());
+
   // Listen to global billing actions triggered from Jarvis HUD or voice engine
   useEffect(() => {
     const handleGlobalBillingAction = (e: any) => {
       const detail = e.detail;
       if (!detail) return;
+
+      if (detail.actionId) {
+        if (processedBillingActionIdsRef.current.has(detail.actionId)) return;
+        processedBillingActionIdsRef.current.add(detail.actionId);
+      }
+
       if (detail.action === 'ADD_ITEMS' && detail.items) {
-        if (detail.customerName) setBillCustomer(detail.customerName);
+        if (detail.customerName) {
+          const matched = customers.find(c => c.name.toLowerCase() === String(detail.customerName).toLowerCase().trim());
+          // Only select an exact existing customer; never silently map a voice name
+          // to a different customer record.
+          if (matched) {
+            setBillCustomer(matched.name);
+            setSelectedCustomerId(matched.id);
+          } else {
+            setBillCustomer(detail.customerName);
+            setSelectedCustomerId('');
+          }
+        }
         setBillItems(prev => {
           let updated = [...prev];
           for (let idx = 0; idx < detail.items.length; idx++) {
@@ -566,8 +567,16 @@ export const BillingSubtab: React.FC<BillingSubtabProps> = ({
     };
 
     window.addEventListener('notibook:billing-action', handleGlobalBillingAction);
+
+    // Drain any pending billing action dispatched before BillingSubtab was mounted
+    if (typeof window !== 'undefined' && (window as any).__notibook_pending_bill_action) {
+      const pending = (window as any).__notibook_pending_bill_action;
+      (window as any).__notibook_pending_bill_action = null;
+      handleGlobalBillingAction({ detail: pending });
+    }
+
     return () => window.removeEventListener('notibook:billing-action', handleGlobalBillingAction);
-  }, [products]);
+  }, [products, customers]);
 
   // Synchronize billing input with real-time Sarvam AI voice session
   useEffect(() => {

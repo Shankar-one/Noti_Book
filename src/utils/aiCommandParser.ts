@@ -113,6 +113,21 @@ export function parseBusinessCommand(
   // 7. Advanced Billing & Catalogue Matcher (handles multi-items, Hinglish, quantities, adjustments, removals)
   const billingVoiceResult = parseBillingVoiceIntent(text, catalogProducts);
 
+  if (billingVoiceResult.action === 'OPEN_BILLING') {
+    return {
+      action: 'unknown',
+      message: 'Opening the billing screen. Which products would you like to add?',
+    };
+  }
+
+  if (billingVoiceResult.action === 'CLARIFY') {
+    const unmatched = billingVoiceResult.unmatchedItems?.join(', ') || 'those items';
+    return {
+      action: 'unknown',
+      message: billingVoiceResult.clarificationMessage || `I could not find "${unmatched}" in your catalogue. Please clarify which product you'd like to add.`,
+    };
+  }
+
   if (billingVoiceResult.action === 'ADD_ITEMS' && billingVoiceResult.items && billingVoiceResult.items.length > 0) {
     const items = billingVoiceResult.items.map(m => ({
       name: m.product.name,

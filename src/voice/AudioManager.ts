@@ -80,6 +80,9 @@ export class AudioManager {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       return { granted: false, error: 'Microphone is not supported in this browser environment.' };
     }
+    if (typeof window !== 'undefined' && !window.isSecureContext && window.location.hostname !== 'localhost') {
+      return { granted: false, error: 'Microphone access requires this site to use HTTPS.' };
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -124,6 +127,9 @@ export class AudioManager {
     onVolume?: (volume: number) => void
   ): Promise<void> {
     if (this.isCapturing) return;
+    if (typeof window !== 'undefined' && !window.isSecureContext && window.location.hostname !== 'localhost') {
+      throw new Error('Microphone access requires HTTPS on deployed websites.');
+    }
 
     this.onAudioChunkCallback = onChunk;
     this.onVolumeChangeCallback = onVolume;

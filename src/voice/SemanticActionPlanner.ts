@@ -947,6 +947,46 @@ Interpret the complete English utterance semantically and return strictly valid 
     // 0c. Billing & Catalogue Intents (Products, Adjustments, Removals)
     const billingIntent = parseBillingVoiceIntent(raw, ((db && db.products) || []) as any);
     const billLang = detectLanguage(raw) || 'english';
+    if (billingIntent.action === 'OPEN_BILLING') {
+      return {
+        detectedLanguage: billLang,
+        primaryIntent: 'NAVIGATE',
+        userGoalSummary: 'Open billing screen',
+        requiresConfirmation: false,
+        entities: { page: 'billing', destination: 'billing' },
+        references: { isPronounOrReference: false, refersTo: 'none' },
+        missingInformation: [],
+        ambiguities: [],
+        naturalResponseSuggestion:
+          billLang === 'hindi'
+            ? 'बिलिंग स्क्रीन खोल रहा हूँ। आप कौन से सामान जोड़ना चाहते हैं?'
+            : billLang === 'hinglish'
+            ? 'Billing screen open kar raha hoon. Kaun se items add karne hain?'
+            : 'Opening billing screen. Which products would you like to add?',
+        actions: [{ action: 'NAVIGATE', parameters: { destination: 'billing', page: 'billing' } }],
+      };
+    }
+    if (billingIntent.action === 'CLARIFY') {
+      const unmatched = billingIntent.unmatchedItems?.join(', ') || 'those items';
+      const clarifyText = billingIntent.clarificationMessage || (
+        billLang === 'hindi'
+          ? `कैटलॉग में "${unmatched}" नहीं मिला। कृपया बताएं कि आप कौन सा सामान जोड़ना चाहते हैं।`
+          : `I couldn't find "${unmatched}" in your catalogue. Which product did you mean?`
+      );
+      return {
+        detectedLanguage: billLang,
+        primaryIntent: 'CONVERSATIONAL',
+        userGoalSummary: `Clarify products: ${unmatched}`,
+        requiresConfirmation: false,
+        entities: {},
+        references: { isPronounOrReference: false, refersTo: 'none' },
+        missingInformation: [],
+        ambiguities: [],
+        clarificationQuestion: clarifyText,
+        naturalResponseSuggestion: clarifyText,
+        actions: [],
+      };
+    }
     if (billingIntent.action === 'ADD_ITEMS' && billingIntent.items && billingIntent.items.length > 0) {
       const items = billingIntent.items.map(m => ({
         name: m.product.name,

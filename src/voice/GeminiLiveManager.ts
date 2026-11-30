@@ -78,8 +78,12 @@ export class GeminiLiveManager {
         this.contextManager.clearPendingConfirmation();
         this.callbacks.onPendingConfirmationChange?.(null);
 
-        // Notify transaction first, then authoritative customer record so balance is never double-incremented
-        if (data.newTransaction) {
+        const toolCalls = data.toolCalls || (data.toolCall ? [data.toolCall] : []);
+        const createdSale = toolCalls.find((tc) => tc.name === 'create_sale' && tc.args?.invoice);
+
+        // A confirmed server sale already includes its invoice, stock update, customer
+        // balance, and payment transaction. Do not replay its transaction locally.
+        if (data.newTransaction && !createdSale) {
           this.contextManager.setActiveTransaction(data.newTransaction);
           this.actionRouter.notifyTransactionAdded(data.newTransaction);
         }
@@ -91,12 +95,14 @@ export class GeminiLiveManager {
           this.contextManager.updateFromContext(data.updatedContext);
         }
 
-        const toolCalls = data.toolCalls || (data.toolCall ? [data.toolCall] : []);
         for (const tc of toolCalls) {
           if (tc.name === 'delete_transaction' && tc.args?.id) {
             this.actionRouter. deleteTransaction(tc.args.id, userLang).catch(() => {});
+          } else if (tc.name === 'create_sale' && tc.args?.invoice) {
+            this.actionRouter.notifyInvoiceCreated(tc.args.invoice, 'server');
           }
         }
+        if (createdSale) this.actionRouter.notifyRefreshData();
 
         const replyText = data.reply && data.reply.trim() ? data.reply.trim() : 'Saved successfully.';
         const responseLang: UserLanguage =

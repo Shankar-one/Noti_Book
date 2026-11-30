@@ -9,9 +9,17 @@ services:
     environment:
       - PORT=3000
       - NODE_ENV=production
-      # Optional external API keys (app operates in complete offline demo mode if not provided)
+      - TRUST_PROXY=${TRUST_PROXY:-true}
+      - VOICE_MAX_AUDIO_BYTES=${VOICE_MAX_AUDIO_BYTES:-10485760}
+      # Secrets are injected at runtime and are never included in the frontend build.
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - SARVAM_API_KEY=${SARVAM_API_KEY:-}
+      - CORS_ORIGINS=${CORS_ORIGINS:-}
       - VITE_SUPABASE_URL=${VITE_SUPABASE_URL:-}
       - VITE_SUPABASE_ANON_KEY=${VITE_SUPABASE_ANON_KEY:-}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     restart: unless-stopped

@@ -22,9 +22,45 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const server = http.createServer(app);
 const port = process.env.PORT || 3000;
+const maxAudioBytes = Number.parseInt(process.env.VOICE_MAX_AUDIO_BYTES || '10485760', 10);
+const configuredOrigins = (process.env.CORS_ORIGINS || '')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
+// TLS is normally terminated by the hosting platform. Trust that proxy only when
+// explicitly configured; this keeps local development behaviour predictable.
+if (process.env.TRUST_PROXY === 'true') {
+  app.set('trust proxy', 1);
+}
+
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'microphone=(self), camera=(), geolocation=()');
+
+  const origin = req.headers.origin;
+  if (origin && configuredOrigins.includes(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  }
+
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(origin && configuredOrigins.includes(origin) ? 204 : 403);
+  }
+  next();
+});
 
 app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+
+// Safe for public load-balancer health checks; intentionally never reports secrets.
+app.get('/healthz', (_req, res) => {
+  res.status(200).json({ status: 'ok' });
+});
 
 // Initialize GoogleGenAI on server with User-Agent header
 const apiKey = process.env.GEMINI_API_KEY || '';
@@ -1736,11 +1772,18 @@ function generateTruthfulResponse(
 app.post('/api/voice/transcribe', async (req, res) => {
   try {
     const { audioData, mimeType, language } = req.body;
-    if (!audioData) {
+    if (!audioData || typeof audioData !== 'string') {
       return res.status(400).json({ error: 'Audio data is required' });
     }
 
     const cleanBase64 = String(audioData).replace(/^data:[^;]+;base64,/, '').trim();
+    if (!cleanBase64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleanBase64)) {
+      return res.status(400).json({ error: 'Audio data must be base64 encoded' });
+    }
+    const estimatedAudioBytes = Math.floor((cleanBase64.length * 3) / 4);
+    if (!Number.isFinite(estimatedAudioBytes) || estimatedAudioBytes > maxAudioBytes) {
+      return res.status(413).json({ error: 'Audio recording is too large. Please try a shorter command.' });
+    }
     const rawMime = mimeType ? String(mimeType).split(';')[0].trim() : 'audio/webm';
     let transcribedText = '';
 
@@ -1756,13 +1799,21 @@ app.post('/api/voice/transcribe', async (req, res) => {
         formData.append('model', 'saaras:v4');
         formData.append('language_code', language === 'hindi' ? 'hi-IN' : language === 'english' ? 'en-IN' : 'unknown');
 
-        const sarvamRes = await fetch('https://api.sarvam.ai/speech-to-text', {
-          method: 'POST',
-          headers: {
-            'api-subscription-key': sarvamKey,
-          },
-          body: formData,
-        });
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 20000);
+        let sarvamRes: Response;
+        try {
+          sarvamRes = await fetch('https://api.sarvam.ai/speech-to-text', {
+            method: 'POST',
+            headers: {
+              'api-subscription-key': sarvamKey,
+            },
+            body: formData,
+            signal: controller.signal,
+          });
+        } finally {
+          clearTimeout(timeout);
+        }
 
         if (sarvamRes.ok) {
           const sarvamJson = (await sarvamRes.json()) as any;
@@ -1774,8 +1825,7 @@ app.post('/api/voice/transcribe', async (req, res) => {
             }
           }
         } else {
-          const errText = await sarvamRes.text();
-          console.warn(`[AudioTranscription] Sarvam REST returned ${sarvamRes.status}:`, errText);
+          console.warn(`[AudioTranscription] Sarvam REST returned ${sarvamRes.status}`);
         }
       } catch (sarvamErr: any) {
         console.warn('[AudioTranscription] Sarvam REST attempt error:', sarvamErr.message || sarvamErr);
@@ -1832,11 +1882,14 @@ CRITICAL RULES:
       }
     }
 
-    console.log(`[AudioTranscription] Final transcript: "${transcribedText}"`);
+    if (!transcribedText && !sarvamKey && !ai) {
+      return res.status(503).json({ error: 'Voice transcription is not configured. Please use manual billing or contact the site administrator.' });
+    }
+    console.log(`[AudioTranscription] Final transcript length: ${transcribedText.length}`);
     return res.json({ transcript: transcribedText });
   } catch (err: any) {
-    console.error('[AudioTranscription] Error:', err);
-    return res.status(500).json({ error: err.message || 'Transcription error' });
+    console.error('[AudioTranscription] Error:', err?.message || err);
+    return res.status(500).json({ error: 'Voice transcription is temporarily unavailable. Please use manual billing and try again later.' });
   }
 });
 
@@ -2379,11 +2432,109 @@ app.post('/api/voice/chat', async (req, res) => {
   }
 
   // 5. Financial Write Intents: Require Human Confirmation before mutating balances/transactions
-  if (MUTATING_VOICE_INTENTS.has(primaryIntentStr) || plan.requiresConfirmation) {
-    const strictIntent = (interp?.intent || primaryIntentStr) as StrictVoiceIntent;
-    
-    // Check if utterance contains catalogue billing items or customer prefix
-    const billingParsed = parseBillingVoiceIntent(message, products as any);
+  // A command that explicitly asks to create/generate a bill with catalogue items
+  // is a sale, not merely a draft-bill edit.
+  const billingParsed = parseBillingVoiceIntent(message, products as any);
+
+  if (billingParsed.action === 'OPEN_BILLING') {
+    const openMsg = userLang === 'hindi'
+      ? 'बिलिंग स्क्रीन खोल रहा हूँ। आप कौन से सामान जोड़ना चाहते हैं?'
+      : 'Opening the billing screen. Which products would you like to add?';
+    return res.json({
+      reply: openMsg,
+      plan,
+      requiresConfirmation: false,
+      pendingConfirmation: null,
+      executionResults: [{ action: 'NAVIGATE', success: true, destination: 'billing' }],
+      toolCalls: [{ name: 'navigate', args: { destination: 'billing' } }],
+      updatedContext: {
+        ...context,
+        detectedLanguage: userLang,
+      },
+    });
+  }
+
+  if (billingParsed.action === 'CLARIFY') {
+    const unmatched = billingParsed.unmatchedItems?.join(', ') || 'those items';
+    const clarifyMsg = billingParsed.clarificationMessage || (
+      userLang === 'hindi'
+        ? `कैटलॉग में "${unmatched}" नहीं मिला। कृपया बताएं कि आप कौन सा सामान जोड़ना चाहते हैं।`
+        : `I could not find "${unmatched}" in your catalogue. Which product did you mean?`
+    );
+    return res.json({
+      reply: clarifyMsg,
+      plan,
+      requiresConfirmation: false,
+      pendingConfirmation: null,
+      executionResults: [],
+      toolCalls: [],
+      updatedContext: {
+        ...context,
+        detectedLanguage: userLang,
+      },
+    });
+  }
+
+  // PART 4 FIX: If voice command extracted billing products (ADD_ITEMS), transfer them into the
+  // shared Billing page draft via add_to_bill toolCall — do NOT create a pending confirmation
+  // or save an invoice automatically. The user confirms on the actual Billing page.
+  if (billingParsed.action === 'ADD_ITEMS' && billingParsed.items && billingParsed.items.length > 0) {
+    const draftItems = billingParsed.items.map(bi => ({
+      name: bi.product.name,
+      qty: bi.requestedQty,
+      price: bi.product.sellPrice,
+      productId: bi.product.id,
+      availableStock: bi.product.stockQty,
+    }));
+    const customerForDraft = billingParsed.customerName || plan.entities?.customerName || null;
+    const itemSummary = draftItems.map(i => `${i.qty} ${i.name}`).join(', ');
+    const confirmMsg = userLang === 'hindi'
+      ? `बिलिंग में ${itemSummary} जोड़ दिया गया है। कृपया बिलिंग पेज पर देखें और कन्फर्म करें।`
+      : customerForDraft
+      ? `I've added the products to ${customerForDraft}'s bill. Please review the bill on the Billing page.`
+      : `I've added ${itemSummary} to the bill. Please review the bill on the Billing page.`;
+    // Also navigate to billing tab
+    const navigateToolCall = { name: 'navigate', args: { destination: 'billing' } };
+    const addToBillToolCall = { name: 'add_to_bill', args: { items: draftItems, customerName: customerForDraft } };
+    return res.json({
+      reply: confirmMsg,
+      plan,
+      requiresConfirmation: false,
+      pendingConfirmation: null,
+      executionResults: [{ action: 'ADD_TO_BILL', success: true, items: draftItems }],
+      toolCalls: [navigateToolCall, addToBillToolCall],
+      updatedContext: {
+        ...context,
+        detectedLanguage: userLang,
+      },
+    });
+  }
+
+  const requestsInvoiceCreation = false; // ADD_ITEMS now handled above; no other case triggers invoice creation from voice
+  if (MUTATING_VOICE_INTENTS.has(primaryIntentStr) || plan.requiresConfirmation || requestsInvoiceCreation) {
+    const strictIntent = (requestsInvoiceCreation ? 'CREATE_SALE' : (interp?.intent || primaryIntentStr)) as StrictVoiceIntent;
+
+    if (requestsInvoiceCreation && billingParsed.customerName) {
+      const customerResolution = resolveCustomerAgainstDatabase(billingParsed.customerName, customers as any);
+      if (customerResolution.status === 'NOT_FOUND') {
+        return res.json({
+          reply: `Customer "${customerResolution.searchedName || billingParsed.customerName}" was not found. Would you like to create a new customer, or choose an existing customer?`,
+          plan,
+          requiresConfirmation: false,
+          executionResults: [],
+          toolCalls: [],
+        });
+      }
+      if (customerResolution.status === 'AMBIGUOUS') {
+        return res.json({
+          reply: `More than one customer matches "${billingParsed.customerName}". Please choose: ${(customerResolution.candidates || []).map(c => c.name).join(', ')}.`,
+          plan,
+          requiresConfirmation: false,
+          executionResults: [],
+          toolCalls: [],
+        });
+      }
+    }
     let extractedBillItems: any[] | undefined = undefined;
     let computedBillAmount: number | null = null;
 
@@ -2765,9 +2916,9 @@ server.on('upgrade', (request, socket, head) => {
 sarvamWss.on('connection', (clientWs, request) => {
   const sarvamKey = process.env.SARVAM_API_KEY;
   if (!sarvamKey) {
-    console.error('[SarvamWS] SARVAM_API_KEY is not configured in .env');
-    clientWs.send(JSON.stringify({ type: 'error', error: 'SARVAM_API_KEY is missing on server' }));
-    clientWs.close(1008, 'API key missing');
+    console.error('[SarvamWS] Sarvam voice service is not configured');
+    clientWs.send(JSON.stringify({ type: 'error', error: 'Live voice transcription is unavailable. You can continue using manual billing.' }));
+    clientWs.close(1008, 'Voice service unavailable');
     return;
   }
 

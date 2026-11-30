@@ -1,5 +1,5 @@
-# Use official Node.js 20 LTS Alpine image
-FROM node:20-alpine
+# Use official Node.js 22 LTS Alpine image
+FROM node:22-alpine
 
 WORKDIR /app
 
